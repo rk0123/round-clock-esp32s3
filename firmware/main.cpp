@@ -50,6 +50,8 @@ extern uint8_t Touch_interrupts;
 
 #include "ui_kit.h"       // 二期统一 UI 组件（页面底 / 圆键 / 胶囊键 / 蛋形）
 #include "pet.h"          // WorkBuddy Buddy 七态桌面伙伴（旧拓麻歌子见 pet_v29_sealed.h）
+#include "pet_dango.h"    // v3.3 坨坨：养成内核移植自 gitee digipet_-esp32
+#include "pet_sprites.h"  // 上游像素素材（RGB565，色键 0xF81F）
 #include "buddy_cloud.h"  // 云端推送源：WiFi 轮询 /api/state + 回传 OK/NO
 #include "words.h"        // v1.0 百词斩式背单词（内含 wordbank.h）
 #include "mic_recorder.h" // v1.0 ES7210 双麦录音（官方驱动）
@@ -152,11 +154,14 @@ struct BatteryState {
   bool     valid = false;
   bool     charging = false;
   int      soc = 0, mv = 0, ma = 0, rm = 0, fcc = 0;
+  int      socShow = 0;    // v3.3：屏上真正显示的百分比（虚拟库仑计，见下面 battSocFuse）
   uint16_t status = 0;
   uint16_t opStatus = 0;   // v3.1.2：OperationStatus(0x3D)，bit0=CHG bit1=FC，BQ27xxx 标准位
   uint32_t lastMs = 0;
 };
 static BatteryState gBat;
+// 坨坨主页：240x240 画面 1:1 居中 + 圆屏虚拟按键（要读 gBat，所以必须在这儿 include）
+#include "pet_ui.h"
 static int gBatFail = 0;      // 连续读取失败次数（v3.0 去抖，3 次才判无效）
 // 验收注入：串口 BATF <soc> [chg] 可强制电量显示（-1 = 用真实读数），
 // 只为在没有真实低电/充电工况时验证颜色与格数，不写 NVS、不影响电量计本身。
@@ -177,6 +182,104 @@ static int  gMvIdx = 0, gMvCnt = 0, gMvDelta = 0;
 struct ChgSample { uint16_t mv; int16_t ma; uint8_t soc; uint8_t chg; };
 static ChgSample gChgHist[40];
 static int gChgHistN = 0, gChgHistIdx = 0;
+
+// ---------------------------------------------------------------- 虚拟电量计（v3.3）
+// 电量显示不准的根因不在读取，在这颗芯片没被配置过：
+//   fcc 报 3000mAh，而板上是 500mAh 电芯 → SOC 的刻度整个被拉长 6 倍。
+// 于是"插着充电器两三个小时百分比几乎不动"，满电时也只显示 30%。
+// 改它得 UNSEAL 后写 Data Memory（有变砖风险），所以固件里自己算一个出来：
+//   充电 / 放电  → 按标称容量做库仑积分（电流寄存器实测可用：+354 / -269mA）
+//   静置（|ma|<40）→ 用开路电压查表锚定（此时端电压 ≈ OCV，最可信）
+//   停充但插着线（op bit1 FC=1）→ 直接认作 100%
+// 电量计自己那个 soc 仍然读、仍然打日志，只当参考，不再上屏。
+static float    gVsoc     = -1.0f;   // 虚拟 SOC，-1 = 还没有初值
+static uint32_t gVsocMs   = 0;       // 上次积分时刻
+static int      gBatMah   = 500;     // 电芯标称容量（NVS rcfg/batmah 可覆盖）
+static int      gOcvSoc   = -1;      // 最近一次 OCV 估计（调试用）
+static int      gIdleSec  = 0;       // 连续静置秒数
+static uint32_t gVsocSaveMs = 0;
+
+// 单节锂电 OCV-SOC 曲线（4.20V 体系）。3500mV 以下平台太平，细分没意义；
+// 段内线性插值足够 —— 屏上只有 6 格 + 百分比整数。
+static const struct { uint16_t mv; uint8_t pct; } kOcvTab[] = {
+  {3300, 0},  {3450, 3},  {3550, 8},  {3620, 15}, {3680, 25}, {3720, 33},
+  {3760, 42}, {3800, 52}, {3840, 62}, {3880, 70}, {3920, 77}, {3960, 83},
+  {4000, 88}, {4050, 93}, {4100, 97}, {4150, 100},
+};
+static int ocvToSoc(int ocvMv) {
+  const int n = (int)(sizeof(kOcvTab) / sizeof(kOcvTab[0]));
+  if (ocvMv <= (int)kOcvTab[0].mv) return 0;
+  if (ocvMv >= (int)kOcvTab[n - 1].mv) return 100;
+  for (int i = 1; i < n; i++) {
+    if (ocvMv <= (int)kOcvTab[i].mv) {
+      int m0 = kOcvTab[i - 1].mv, m1 = kOcvTab[i].mv;
+      int p0 = kOcvTab[i - 1].pct, p1 = kOcvTab[i].pct;
+      return p0 + (int)(((long)(ocvMv - m0) * (p1 - p0) + (m1 - m0) / 2) / (m1 - m0));
+    }
+  }
+  return 100;
+}
+// 端电压 → 开路电压。500mAh 小电芯 + 保护板，实测内阻约 0.3Ω：
+// 充电时端压高于 OCV、放电时低于 OCV，符号不能弄反，否则充放电两头一起偏。
+static int battOcv(int mv, int ma) {
+  return mv - (int)((long)ma * 300 / 1000);   // 300mΩ
+}
+// 单个 3s 采样周期的融合更新。dt 用真实经过时间，丢帧也不会积少。
+static void battSocFuse(uint32_t now, int mv, int ma, uint16_t op) {
+  if (gVsocMs == 0) gVsocMs = now;
+  float dtH = (now - gVsocMs) / 3600000.0f;
+  if (dtH < 0 || dtH > 0.02f) dtH = 0.003f;    // 首帧 / 长时间挂起：按 3s 算
+  gVsocMs = now;
+
+  const int ocvMv = battOcv(mv, ma);
+  gOcvSoc = ocvToSoc(ocvMv);
+  const int capMah = (gBatMah >= 100 && gBatMah <= 5000) ? gBatMah : 500;
+  if (gVsoc < 0) gVsoc = (float)gOcvSoc;      // 开机第一帧直接取 OCV 真值
+
+  const bool fc = (op & 0x02) != 0;
+  if (ma > 40) {
+    // 充电：纯积分。这里**不做** OCV 锚定 —— 充电时端电压被恒流抬得比 OCV 高，
+    // 硬拉会把百分比按在低处不动，正是要修的那个观感。
+    gVsoc += (float)ma * dtH / (float)capMah * 100.0f;
+    // 但 OCV 可以当"真实值下限"：极化只会让端压偏高、算出的 OCV 偏高，
+    // 所以「电压比积分跑得快」意味着积分落后，要跟上去 —— 否则充到 4.1V 时
+    // 百分比还卡在 85%，最后靠 FC 位一下跳到 100%，看着像坏了。
+    if (gOcvSoc - 2 > gVsoc) gVsoc += ((float)(gOcvSoc - 2) - gVsoc) * 0.30f;
+    gIdleSec = 0;
+  } else if (ma < -40) {
+    // 放电：积分，另外和 OCV 差得太多时慢速纠偏（6%/次），防止长期漂移。
+    // 阈值 10%：小电流放电时 OCV 补偿本就有 ±5% 误差，太敏感会来回跳；
+    // 但也不能太宽，否则充电阶段标高的值拔线后要很久才降回来。
+    gVsoc -= (float)(-ma) * dtH / (float)capMah * 100.0f;
+    if (abs((int)gVsoc - gOcvSoc) > 10) gVsoc += ((float)gOcvSoc - gVsoc) * 0.06f;
+    gIdleSec = 0;
+  } else {
+    // 电流 ~0：要么拔线静置，要么插着线但已充满停充。
+    gIdleSec += (int)(dtH * 3600.0f) + 1;
+    if (fc) gVsoc = 100.0f;                    // FC 位：充电器自己说满了，直接认
+    else if (gIdleSec >= 12) gVsoc += (gOcvSoc - gVsoc) * 0.2f;  // 静置 12s 后锚定
+  }
+  if (gVsoc < 0.0f) gVsoc = 0.0f;
+  if (gVsoc > 100.0f) gVsoc = 100.0f;
+  gBat.socShow = (int)(gVsoc + 0.5f);
+  // 每 5 分钟把估算值落盘一次：关机再开不会从 60% 掉回 OCV 算出来的 45%。
+  // 真正静置超过 12s 时会自己锚回 OCV，所以这个缓存过时了也会被纠正。
+  if (millis() - gVsocSaveMs > 300000UL || gVsocSaveMs == 0) {
+    gVsocSaveMs = millis();
+    Preferences p;
+    if (p.begin("rcfg", false)) { p.putInt("batsoc", gBat.socShow); p.end(); }
+  }
+}
+// 开机恢复：容量与上次估算值。老固件没这两个键时按 500mAh / 无缓存处理。
+static void battSocRestore() {
+  Preferences p;
+  if (!p.begin("rcfg", true)) return;
+  int cap = p.getInt("batmah", 500);
+  int v   = p.getInt("batsoc", -1);
+  p.end();
+  if (cap >= 100 && cap <= 5000) gBatMah = cap;
+  if (v >= 0 && v <= 100) gVsoc = (float)v;   // gVsoc 已非 -1，fuse 里不再用 OCV 初始化
+}
 
 static bool bqRead16(uint8_t reg, uint16_t &v) {
   // 触摸任务与主循环都会读 I²C（还有 RTC、ES8311），统一走 I2C_Lock 串行
@@ -244,7 +347,7 @@ static void batteryPoll(bool force = false) {
       // 注意这里**没有**"电压下跌 -> 判未充电"这条 —— 电池充满后电压本就在缓慢
       // 回落（实测 d24 常 -1~-2mV），拿它当证据会让光点一帧有一帧无。
       bool want = gChgState;
-      if (gMvDelta >= 4 && gBat.soc < 100) want = true;   // 明显抬压 = 正在灌电
+      if (gMvDelta >= 4 && gBat.socShow < 100) want = true;   // 明显抬压 = 正在灌电
       else if (gMvCnt >= 8 && opChg)       want = true;   // 电量计自报 CHG
       if (want != gChgState) {
         if (++gChgHyst >= 2) { gChgState = want; gChgHyst = 0; }
@@ -253,14 +356,17 @@ static void batteryPoll(bool force = false) {
     if (prev != gChgState)
       Serial.printf("[CHG] %s -> %s  ma=%d mv=%d d24=%+dmV soc=%d%% op=0x%04X\n",
                     prev ? "CHARGING" : "IDLE", gChgState ? "CHARGING" : "IDLE",
-                    gBat.ma, gBat.mv, gMvDelta, gBat.soc, (unsigned)op);
+                    gBat.ma, gBat.mv, gMvDelta, gBat.socShow, (unsigned)op);
   }
   gBat.charging = gBat.valid && gChgState;
   (void)dsg;
+  // v3.3：屏上百分比改由虚拟电量计给（电量计的 soc 刻度是错的，见 battSocFuse 上面注释）
+  if (gBat.valid) battSocFuse(millis(), gBat.mv, gBat.ma, op);
+  else           gBat.socShow = -1;
   if (gBat.valid) {
     gChgHist[gChgHistIdx].mv  = (uint16_t)gBat.mv;
     gChgHist[gChgHistIdx].ma  = (int16_t)gBat.ma;
-    gChgHist[gChgHistIdx].soc = (uint8_t)gBat.soc;
+    gChgHist[gChgHistIdx].soc = (uint8_t)gBat.socShow;
     gChgHist[gChgHistIdx].chg = gBat.charging ? 1 : 0;
     gChgHistIdx = (gChgHistIdx + 1) % 40;
     if (gChgHistN < 40) gChgHistN++;
@@ -1397,7 +1503,7 @@ static void drawBatteryArc(int cx, int cy) {
   const float GAPF  = 0.10f;  // 格两端各让 0.10 格 ≈ 1.6px 缝
 
   bool avail = (gBatFakeSoc >= 0) || gBat.valid;
-  int  soc   = (gBatFakeSoc >= 0) ? gBatFakeSoc : gBat.soc;
+  int  soc   = (gBatFakeSoc >= 0) ? gBatFakeSoc : gBat.socShow;   // v3.3：用虚拟电量计的值
   bool chg   = (gBatFakeSoc >= 0) ? (gBatFakeChg > 0) : gBat.charging;
   if (!avail) {
     drawText(cx, cy + 26, "USB", COL(120, 132, 142), 12, 1, 1);
@@ -1550,7 +1656,7 @@ static void renderAnalog() {
 //   充电 琥珀黄 / ≤15% 红 / 平常 绿。没电池（只有 USB）就画灰壳空腔，不假装 0%。
 static int battSocVal() {
   if (gBatFakeSoc >= 0) return gBatFakeSoc;
-  return gBat.valid ? gBat.soc : -1;
+  return gBat.valid ? gBat.socShow : -1;    // v3.3：虚拟电量计
 }
 // v2.2：数字表盘电量 = 4 个小方块（用户否掉了电池壳造型 —— 太小做不出"壳+极片+液面"）。
 // 竖排在天气图标左侧，从下往上点亮：25%/格。配色沿用全机一套（≤15% 红 / 平常绿）。
@@ -3065,7 +3171,9 @@ static void renderMemo() {
   uiBtn(APP_BTN_RR, APP_BTN_Y, APP_BTN_R, "清单", UI_G);
 }
 
-static void renderPet()   { petRender(); }
+// v3.3：宠物页换成团子精灵。Buddy 的 tick 仍然要推（授权超时/状态迁移在里面），
+// 但不再画它的界面 —— 两套 UI 都画会互相盖。
+static void renderPet()   { petTick(); dgUiRender(); }
 
 // ---------------- 录音机：长录音 → AI 会议纪要 ----------------
 // ---------------- 录音机（v2.5）：录音 → TF 卡 → 回放；纪要可选 ----------------
@@ -3721,6 +3829,9 @@ bool cfgExtra(const String &raw) {
       up == "PETDIZZY" || up == "PETHEART" || up.startsWith("PETJSON ")) {
     petCmd(raw); return true;
   }
+  // v3.3 团子精灵：DANGO / DANGOFEED / DANGOCLEAN / DANGOPET / DANGOSLEEP
+  //                 / DANGOSTAGE n / DANGOSICK n / DANGOCURE / DANGORESET
+  if (up.startsWith("DANGO")) { dgCmd(raw); return true; }
   // 云端推送源：WBCLOUD <url> <token> / WBCLOUDOFF / WBCLOUDSTAT / WBCLOUDNOW
   if (up.startsWith("WBCLOUD ")) {
     String rest = raw.substring(8);
@@ -3813,12 +3924,24 @@ bool cfgExtra(const String &raw) {
   }
   if (up == "BAT") {
     batteryPoll(true);
-    Serial.printf("[BAT] BQ27220 @0x55 valid=%d soc=%d%% mv=%d ma=%d charging=%d "
-                  "status=0x%04X dsg=%d op=0x%04X d24=%+dmV rm=%dmAh fcc=%dmAh\n",
-                  (int)gBat.valid, gBat.soc, gBat.mv, gBat.ma, (int)gBat.charging,
+    Serial.printf("[BAT] BQ27220 @0x55 valid=%d soc=%d%% (ec=%d%%) mv=%d ma=%d charging=%d "
+                  "status=0x%04X dsg=%d op=0x%04X d24=%+dmV rm=%dmAh fcc=%dmAh cap=%dmAh\n",
+                  (int)gBat.valid, gBat.socShow, gBat.soc, gBat.mv, gBat.ma, (int)gBat.charging,
                   (unsigned)gBat.status, (int)((gBat.status & 0x01) != 0),
-                  (unsigned)gBat.opStatus, gMvDelta, gBat.rm, gBat.fcc);
+                  (unsigned)gBat.opStatus, gMvDelta, gBat.rm, gBat.fcc, gBatMah);
     if (!gBat.valid) Serial.println("[BAT] no ACK or battery voltage out of range -> UI shows NO BAT / USB");
+    return true;
+  }
+  // v3.3：标称容量写 NVS。电量计报的 fcc=3000mAh 是出厂默认值、不是这颗电芯，
+  // 虚拟库仑计要按真实容量积分，所以给一个可以覆盖的口子（500 = 板上标称）。
+  if (up.startsWith("BATCAP ")) {
+    int v = up.substring(7).toInt();
+    if (v < 100 || v > 5000) { Serial.println("[BAT] capacity out of range (100..5000 mAh)"); return true; }
+    gBatMah = v;
+    Preferences p;
+    if (p.begin("rcfg", false)) { p.putInt("batmah", v); p.end(); }
+    Serial.printf("[BAT] capacity = %d mAh, stored. rate @354mA = %.1f%%/h\n",
+                  v, 354000.0f / v);
     return true;
   }
   // v3.1.2：回放电池采样历史（最旧 -> 最新，3s 一条）。用途：拔掉 USB 时串口跟着断，
@@ -4035,8 +4158,8 @@ bool cfgExtra(const String &raw) {
                     audioPodMerged() ? "ALL SOURCES" : audioPodFeedName(),
                     audioPodMerged() ? "YES" : "NO", audioPodJob());
     if (gBat.valid) {
-      Serial.printf("  Battery   : %d%%  %dmV  %dmA  %s (BQ27220)\n",
-                    gBat.soc, gBat.mv, gBat.ma, batteryStateText());
+      Serial.printf("  Battery   : %d%%  %dmV  %dmA  %s (virtual coulomb counter, ec=%d%%)\n",
+                    gBat.socShow, gBat.mv, gBat.ma, batteryStateText(), gBat.soc);
     } else {
       Serial.println("  Battery   : NO BAT / USB (BQ27220 not responding)");
     }
@@ -4298,7 +4421,7 @@ static void handleTap(int x, int y) {
       wordTap(x, y);
       break;
     case P_PET:
-      petTap(x, y);
+      dgUiTap(x, y);
       break;
     case P_WIFI: {
       if (gWifiState == W_LIST) {
@@ -4584,6 +4707,7 @@ void setup() {
   cfgLoad();                  // NVS 覆盖 config.h 默认值
   cloudLoadCreds();           // 百炼凭据（必须在这里读，全局构造时 NVS 还没 init）
   petInit();                  // WorkBuddy Buddy：从 NVS 读回状态
+  dgInit();                   // v3.3 团子精灵：读档 + 离线追赶
   wbCloudInit();              // 云端推送源 URL/token（未配置则维持串口 DEMO）
   wordInit();                 // v1.0 背单词：读回词书与进度
   todoLoad();                 // v1.0 云端 AI：读回 Todo 清单
@@ -4598,10 +4722,11 @@ void setup() {
   cfgShow();
 
   I2C_Init();
+  battSocRestore();          // v3.3：容量 + 上次估算值（老固件没有这两个键就按默认）
   batteryPoll(true);         // v0.16：开机探测 BQ27220 并打印一次真实读数
-  Serial.printf("[BOOT] BQ27220 @0x55: %s soc=%d%% %dmV %dmA %s\n",
-                gBat.valid ? "OK" : "NOT FOUND / NO BAT", gBat.soc, gBat.mv, gBat.ma,
-                batteryStateText());
+  Serial.printf("[BOOT] BQ27220 @0x55: %s soc=%d%% %dmV %dmA %s (cap=%dmAh)\n",
+                gBat.valid ? "OK" : "NOT FOUND / NO BAT", gBat.socShow, gBat.mv, gBat.ma,
+                batteryStateText(), gBatMah);
   // v0.19：板载 PCF85063 RTC —— 有电池时断网开机时间也是准的，盖掉"编译时刻"兜底。
   // RTC 读不出可信时间（没装备用电池/从没设过）时，退回 NVS 里最后一次对好的时间。
   setenv("TZ", "CST-8", 1);

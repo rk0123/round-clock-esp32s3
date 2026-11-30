@@ -183,16 +183,16 @@ def main():
     port = sys.argv[1] if len(sys.argv) > 1 else "COM12"
     out = sys.argv[2] if len(sys.argv) > 2 else "preview/frame.png"
     tgt = sys.argv[3] if len(sys.argv) > 3 else None
-    extra = sys.argv[4] if len(sys.argv) > 4 else None
+    extras = sys.argv[4:]          # 支持一串命令，按顺序发
 
     s = open_port(port)
     time.sleep(1.5)
     if tgt is not None:
         send(s, "PAGE " + tgt)
         time.sleep(0.6)
-    if extra:
-        send(s, extra)
-        time.sleep(0.6)
+    for e in extras:                   # 例如 11 "TAP 228 272" "TAP 96 263"
+        send(s, e)
+        time.sleep(0.7)
     fb = grab(s)
     s.close()
     if fb is None:

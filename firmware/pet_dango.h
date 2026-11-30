@@ -1,466 +1,677 @@
 #pragma once
 // ============================================================
-//  团子精灵（Dango Pet）· 圆屏移植版 v3.3
-//  上游：https://gitee.com/weixiaoyixiahaha/digipet_-esp32
-//        团子精灵 DANGO PET v1.9.104（ESP-IDF 5.3 / 240x240 ST7789 方屏 / 三实体键）
+//  坨坨内核 —— 直接跑上游 digipet_-esp32 的 pet.c
 //
-//  移植范围 = **养成内核 + 主页表现**：
-//    · 七项数值、五阶段成长、便便、疾病与治疗、昼夜睡眠 —— 数值与判据逐条对齐
-//      上游 main/core/pet.c 与 main/include/app_config.h，改动都在注释里标了「上游」
-//    · **不搬** 上游 24MB 的 generated_sprites.c（16MB Flash 装不下，且 app 分区已用
-//      2.65MB），团子改成本文件里运行时自绘 —— 团子本来就是圆球，圆屏反而更合适
-//    · **不搬** 职业 / 商店 / 旅行 / RPG / 17 个小游戏 / 星轨玄学馆（那些是独立玩法模块，
-//      逐个移植要重写 main/app/*.c 的控制器；这一版先把「养得住」做扎实）
-//    · 交互从「三实体键（左右 + OK）」改为「触摸圆键 + 点团子」，方屏 240 的版式
-//      改为圆屏 360 安全区 r≤158 的三键 + 双辅键布局
+//  src/dango/ 下是上游 main/core 与 main/include 的原样拷贝，
+//  只把 pet.h 改名为 dango_pet.h（避开本工程 Buddy 的 pet.h）。
+//  规则、数值、成长表全部来自上游，不再自己维护一份。
 //
-//  存 NVS rcfg/petdan（一条 blob，约 70B）。老固件的 Buddy 数据（rcfg/wb.*）不动。
+//  为了不动 pet_ui.h（它用 dg.hunger / dg.stage 这套名字），
+//  这里把状态实例仍叫 dg，类型换成上游的 pet_state_t —— 字段名
+//  hunger/happiness/energy/hygiene/health/discipline/strength/
+//  stage/path/asleep/sick/poops/weight 与上游完全同名。
 // ============================================================
+#include <Preferences.h>
+#include <time.h>
 
-// ------------------------------------------------------------ 数值常量（对齐上游 app_config.h）
-#define DG_STAT_MAX        1000     // 上游 PET_STAT_MAX
-#define DG_EGG_SECONDS     (2u * 60u)          // 蛋 2 分钟自然孵化
-#define DG_BABY_SECONDS    (60u * 60u)         // 上游 PET_BABY_SECONDS：1 小时进软团
-#define DG_CHILD_SECONDS   (24u * 60u * 60u)   // 24 小时进星团
-#define DG_TEEN_SECONDS    (72u * 60u * 60u)   // 72 小时进团子王
-#define DG_HUNGER_AWAKE    1        // 清醒时 饥饿 -1/分钟
-#define DG_HAPPY_AWAKE     4        // 清醒时 开心 -4/分钟（上游最大消耗，属正常）
-#define DG_ENERGY_AWAKE    8        // 清醒时 精力 -8/分钟
-#define DG_HYGIENE_AWAKE   1
-#define DG_ENERGY_SLEEP    80       // 睡眠 精力 +80/分钟
-#define DG_HAPPY_SLEEP     4        // 睡眠 开心 +4/分钟（需安睡条件）
-#define DG_HAPPY_COMFORT   2        // 三项都 >=500 且不病不虚 时 开心 +2/分钟
-#define DG_COMFORT_MIN     500
-#define DG_SLEEP_MIN_HUNGER  220
-#define DG_SLEEP_MIN_HYGIENE 180
-#define DG_SLEEP_MAX_POOPS   1
-#define DG_POOP_MAX          4
-#define DG_POOP_URGENT       3
-#define DG_CARE_MISTAKE_INTERVAL 600   // 每 10 分钟"需要照料却没管"记一次失误
-#define DG_DISEASE_TRIGGER_HEALTH   160
-#define DG_DISEASE_TRIGGER_HYGIENE  70
-#define DG_DISEASE_TRIGGER_MISTAKES 3
-#define DG_DISEASE_RISK_SECONDS     1800   // 关键状态要持续 30 分钟才生病
-#define DG_DISEASE_ACTIVE_LOSS      2      // 病中 健康 -2/分钟
-#define DG_DISEASE_TREAT_SECONDS    300    // 吃药后等 5 分钟复查
-#define DG_HOSPITAL_SECONDS         600    // 住院 10 分钟（上游 4 小时，演示性取舍）
-#define DG_OFFLINE_CATCHUP          600
-#define DG_OFFLINE_HUNGER_FLOOR     180
-#define DG_OFFLINE_HYGIENE_FLOOR    180
-#define DG_OFFLINE_HEALTH_FLOOR     200
-
-// 阶段
-enum : uint8_t { DG_STAGE_EGG = 0, DG_STAGE_BABY, DG_STAGE_CHILD, DG_STAGE_TEEN, DG_STAGE_ADULT, DG_STAGE_N };
-enum : uint8_t { DG_PATH_BALANCED = 0, DG_PATH_CARING, DG_PATH_BATTLE };
-enum : uint8_t { DG_DIS_NONE = 0, DG_DIS_COLD, DG_DIS_STOMACH, DG_DIS_FEVER, DG_DIS_N };
-enum : uint8_t { DG_PHASE_NONE = 0, DG_PHASE_ACTIVE, DG_PHASE_TREATING, DG_PHASE_HOSPITAL };
-
-static const char *const DG_STAGE_CN[DG_STAGE_N] = {
-  "团子蛋", "白团子", "软团子", "星团子", "团子王"
-};
-static const char *const DG_PATH_CN[3] = { "平衡", "温柔", "战斗" };
-static const char *const DG_DIS_CN[DG_DIS_N] = { "健康", "感冒", "肠胃炎", "发烧" };
-// 症状描述：不直接告诉玩家病名，让他按描述选药 —— 上游就是这么设计的
-static const char *const DG_DIS_SYMPTOM[DG_DIS_N] = {
-  "", "打喷嚏 / 鼻子发凉", "肚子咕咕叫 / 不想吃", "脸颊发烫 / 没力气"
-};
-
-// ------------------------------------------------------------ 状态
-struct DangoState {
-  uint32_t magic;      // 'DNG1' 校验，读坏了直接重养，不带着脏数据跑
-  uint16_t ver;
-  uint8_t  stage, path;
-  bool     asleep, sick;
-  uint16_t hunger, happiness, energy, hygiene, health, discipline, strength;
-  uint32_t age;        // 秒
-  uint16_t weight;
-  uint16_t careScore, careMistakes;
-  uint16_t poops, poopTimer, neglect;
-  uint16_t hatch;
-  uint8_t  dis, phase, failedTreat;
-  uint16_t diseaseSec, treatSec, riskSec;
-  uint32_t lastEpoch;  // 上次存档的墙钟（离线追赶用）
-};
-static DangoState  dg;
-static uint32_t    dgLastMs = 0;
-static uint32_t    dgSaveMs = 0;
-static uint8_t     dgPage   = 0;      // 0 主页 / 1 详情
-static uint32_t    dgFxMs   = 0;      // 互动特效结束时刻
-static uint8_t     dgFxKind = 0;      // 1 爱心 / 2 泡泡 / 3 食物
-static char        dgToast[40] = {0};
-static uint32_t    dgToastUntil = 0;
-static uint32_t    dgAnimMs = 0;      // 帧动画基准（呼吸/眨眼）
-static bool        dgDirty = true;
-
-#define DG_MAGIC 0x31474E44u   // 'DNG1' 小端
-
-static uint16_t dgClamp(int v, int max = DG_STAT_MAX) {
-  if (v < 0) return 0;
-  return v > max ? (uint16_t)max : (uint16_t)v;
+// 上游是 C 源码（.c），这里在 C++ 里引用必须包 extern "C"，
+// 否则链接期名字修饰对不上（pet_feed vs _Z8pet_feedP11pet_state_tb）
+extern "C" {
+#include "src/dango/dango_pet.h"
+#include "src/dango/food.h"
+#include "src/dango/career.h"
+#include "src/dango/work.h"
+#include "src/dango/farm.h"
+#include "src/dango/shop_catalog.h"
+#include "src/dango/profile.h"
+#include "src/dango/weather.h"
+#include "src/dango/travel.h"
+#include "src/dango/travel_shop.h"
+#include "src/dango/divination.h"
+#include "src/dango/draw_signs.h"
+#include "src/dango/i18n.h"
 }
+
+// 上游枚举 -> 界面沿用的宏名
+#define DG_STAT_MAX         PET_STAT_MAX
+#define DG_STAGE_EGG        PET_STAGE_EGG
+#define DG_STAGE_BABY       PET_STAGE_BABY
+#define DG_STAGE_CHILD      PET_STAGE_CHILD
+#define DG_STAGE_TEEN       PET_STAGE_TEEN
+#define DG_STAGE_ADULT      PET_STAGE_ADULT
+#define DG_PHASE_ACTIVE     PET_DISEASE_PHASE_ACTIVE
+#define DG_PHASE_HOSPITAL   PET_DISEASE_PHASE_HOSPITAL
+#define DG_HOSPITAL_SECONDS PET_DISEASE_HOSPITAL_STAY_SECONDS
+
+static pet_state_t dg;
+static pet_food_state_t dgFood;   // 食物库存（商店买进来的）
+static farm_state_t     dgFarm;   // 小菜园（上游 farm.c，8 块地按阶段解锁）
+static work_state_t     dgWork;   // 工作中心（上游 work.c）
+static travel_state_t   dgTravel; // 旅行（上游 travel.c + travel_shop.c）
+static divination_state_t dgDiv;  // 占卜（上游 divination.c + draw_signs.c）
+
+static const char *DG_STAGE_CN[5] = { "蛋", "白团", "软团", "星团", "团子王" };
+static const char *DG_DIS_CN[4]   = { "健康", "感冒", "肠胃炎", "发烧" };
+
+// 64 种食物中文名。上游 i18n 只给了 6 个通用食物名（饭团/甜挞/鱼包…），
+// 背包里分不出「草莓蛋糕」和「布丁」，所以按 food.h 的枚举顺序逐条对译。
+static const char *DG_FOOD_CN[PET_FOOD_COUNT] = {
+  "饭团",   "莓果挞", "鱼包",   "南瓜汤", "蜂蜜奶", "能量冻",
+  "丰盛便当", "星星果", "鸡肉饭", "牛肉饭", "蛋包饭", "三文鱼饭",
+  "虾仁饭", "蔬菜饭", "咖喱饭", "蛋皮饭", "炒饭",   "饺子盘",
+  "肉包",   "芝士意面", "番茄意面", "蘑菇意面", "土豆炖菜", "田园沙拉",
+  "冒险便当", "皇家便当", "山珍便当", "海鲜便当", "米烤饭", "草莓蛋糕",
+  "蜂蜜吐司", "苹果派", "奶油泡芙", "巧克力饼", "麻薯",   "布丁",
+  "焦糖布丁", "水果冻", "菠萝包", "可颂",   "甜甜圈", "马卡龙",
+  "棉花糖", "冰淇淋", "芝士蛋糕", "月饼",   "玉米汤", "番茄汤",
+  "蘑菇茶", "莓果汁", "苹果汁", "橙汁",   "葡萄汽水", "奶油汽水",
+  "柠檬茶", "奶茶",   "可可",   "拿铁",   "酸奶",   "椰子水",
+  "桃汁",   "蜜瓜汽水", "彩虹浮冰", "月光茶",
+};
+
+// 7 个职业（0 = 未选）
+static const char *DG_CAREER_CN[PET_CAREER_COUNT] = {
+  "无职业", "探险家", "厨师", "画家", "医生", "运动员", "学者",
+};
+
+// 37 种作物，按 farm.h 的枚举顺序对译（i18n 里那套 key 要过 i18n_key，
+// 这里直接把屏上要用的字提出来，省一层查表）
+static const char *DG_CROP_CN[FARM_CROP_COUNT] = {
+  "空地",   "三叶草", "云莓",   "太阳番茄", "星星玉米", "绒绒南瓜",
+  "月光露", "圆萝卜", "薄荷叶", "水稻",   "纽扣菇", "蜂蜜豆",
+  "可可豆", "彩虹菜", "泡泡生菜", "桃玉米", "莓棉花", "小茄子",
+  "柠檬芽", "月萝卜", "彗星麦", "银河葡萄", "星云椒", "极光甘蓝",
+  "流星土豆", "水晶黄瓜", "日落甜瓜", "云豆", "星光洋葱", "龙草",
+  "星空莲", "金米",   "夜茉莉", "琥珀梨", "极光玫瑰", "梦甜瓜",
+  "天空葫芦",
+};
+
+// ------------------------------------------------------------ 旅行 / 工作 / 占卜 文案
+// 上游旅行目的地没有文字名（它直接画照片缩略图），本机没有那 16 张照片，
+// 所以按「第 0..15 号目的地」的顺序给一套两字地名，和前 6/5/5 段的解锁门槛对齐。
+static const char *DG_DEST_CN[TRAVEL_DESTINATION_COUNT] = {
+  "森林", "海岸", "雪山", "沙漠", "古镇", "花田",
+  "湖泊", "火山", "星空", "极地", "雨林",
+  "海岛", "遗迹", "云端", "月丘", "秘境",
+};
+static const char *DG_SUPPLY_CN[TRAVEL_SUPPLY_COUNT] = { "便当", "莓果", "能量饮" };
+
+static const char *DG_WORK_READY_CN(int r) {
+  switch (r) {
+    case WORK_READY:               return "现在就能上班";
+    case WORK_READY_BUSY:          return "正在上班";
+    case WORK_READY_CAREER_LOCKED: return "要成年且职业5级";
+    case WORK_READY_IDLE_MODE:     return "先打开上班开关";
+    case WORK_READY_NOT_SCHEDULED: return "今天不是工作日";
+    case WORK_READY_OUTSIDE_WINDOW:return "不在上班时段";
+    case WORK_READY_ALREADY_DONE:  return "今天已经上过班";
+    case WORK_READY_CONDITION:     return "状态太差 先照顾它";
+    default:                       return "还不能上班";
+  }
+}
+
+// ------------------------------------------------------------ toast
+static char     dgToast[48] = { 0 };
+static uint32_t dgToastUntil = 0;
 static void dgSay(const char *s) {
   snprintf(dgToast, sizeof(dgToast), "%s", s);
-  dgToastUntil = millis() + 1800;
+  dgToastUntil = millis() + 2200;
 }
 
 // ------------------------------------------------------------ 存档
+// pet_state_t 整块 memcpy 进 NVS（约 300B，远小于单条 blob 上限）。
+static Preferences dgPrefs;
+
 static void dgSave() {
-  dg.lastEpoch = (uint32_t)time(nullptr);
-  Preferences p;
-  if (!p.begin("rcfg", false)) return;
-  p.putBytes("petdan", &dg, sizeof(dg));
-  p.end();
-  dgSaveMs = millis();
-  dgDirty = false;
-}
-static void dgReset(bool keepPath = false) {
-  uint8_t path = keepPath ? dg.path : DG_PATH_BALANCED;
-  memset(&dg, 0, sizeof(dg));
-  dg.magic = DG_MAGIC;
-  dg.ver = 1;
-  dg.path = path;
-  // 初始值与上游 pet_state_default() 一致
-  dg.hunger = 650; dg.happiness = 650; dg.energy = 800;
-  dg.hygiene = 850; dg.health = DG_STAT_MAX;
-  dg.discipline = 300; dg.strength = 120;
-  dg.weight = 5;
-  dg.lastEpoch = (uint32_t)time(nullptr);
-  dgSave();
+  dgPrefs.begin("rcfg", false);
+  dgPrefs.putBytes("dg.st", &dg, sizeof(dg));
+  dgPrefs.putBytes("dg.fd", &dgFood, sizeof(dgFood));
+  dgPrefs.putBytes("dg.fm", &dgFarm, sizeof(dgFarm));
+  dgPrefs.putBytes("dg.wk", &dgWork, sizeof(dgWork));
+  dgPrefs.putBytes("dg.tv", &dgTravel, sizeof(dgTravel));
+  dgPrefs.putBytes("dg.dv", &dgDiv, sizeof(dgDiv));
+  time_t now = time(nullptr);
+  if (now > 1600000000) dgPrefs.putUInt("dg.ts", (uint32_t)now);
+  dgPrefs.end();
 }
 
-// ------------------------------------------------------------ 规则内核（对齐上游 pet.c）
-static uint32_t dgPoopInterval(uint8_t stage) {
-  switch (stage) {
-    case DG_STAGE_BABY:  return 4u * 3600u;
-    case DG_STAGE_CHILD: return 5u * 3600u;
-    case DG_STAGE_TEEN:  return 6u * 3600u;
-    default:             return 8u * 3600u;
-  }
-}
-static uint8_t dgStageForAge(uint32_t age) {
-  if (age >= DG_TEEN_SECONDS)  return DG_STAGE_ADULT;
-  if (age >= DG_CHILD_SECONDS) return DG_STAGE_TEEN;
-  if (age >= DG_BABY_SECONDS)  return DG_STAGE_CHILD;
-  if (age >= DG_EGG_SECONDS)   return DG_STAGE_BABY;
-  return DG_STAGE_EGG;
-}
-static void dgChoosePath() {
-  if (dg.path != DG_PATH_BALANCED) return;
-  if (dg.strength >= 550)                                dg.path = DG_PATH_BATTLE;
-  else if (dg.careScore >= 450 && dg.careMistakes <= 2)   dg.path = DG_PATH_CARING;
-}
-// 按症状/卫生/饥饿/健康/失误加权抽病型（上游 disease_for_pet 的简化版：
-// 去掉天气与职业修正，权重比例保持一致）
-static uint8_t dgRollDisease() {
-  int wCold = 30 + (DG_STAT_MAX - dg.hygiene) / 25 + dg.careMistakes * 4;
-  int wStomach = 20 + (DG_STAT_MAX - dg.hunger) / 30 + dg.poops * 12;
-  int wFever = 10 + (DG_STAT_MAX - dg.health) / 20 + (DG_STAT_MAX - dg.energy) / 40;
-  int total = wCold + wStomach + wFever;
-  if (total <= 0) return DG_DIS_COLD;
-  int r = (int)(random(total));
-  if (r < wCold) return DG_DIS_COLD;
-  if (r < wCold + wStomach) return DG_DIS_STOMACH;
-  return DG_DIS_FEVER;
-}
-static void dgBeginDisease() {
-  dg.sick = true;
-  dg.dis = dgRollDisease();
-  dg.phase = DG_PHASE_ACTIVE;
-  dg.diseaseSec = 0; dg.treatSec = 0; dg.failedTreat = 0;
-  dgSay("团子生病了");
-  dgFxKind = 0;
-}
-static void dgCure() {
-  dg.sick = false; dg.dis = DG_DIS_NONE; dg.phase = DG_PHASE_NONE;
-  dg.diseaseSec = 0; dg.treatSec = 0; dg.riskSec = 0;
-  dgSay("治好啦");
-  dgFxKind = 1; dgFxMs = millis() + 1600;
-}
-// 住院：上游是"误诊 2 次 / 累计 3 次出院时退一阶"。这里保留退阶，住院时长压到 10 分钟
-// （演示设备不会真的挂着 4 小时等床位）。
-static void dgHospitalize() {
-  dg.phase = DG_PHASE_HOSPITAL;
-  dg.treatSec = 0;
-  dg.health = dgClamp((int)dg.health + 260);
-  dgSay("转去住院了");
-}
-static void dgDischarge() {
-  if (dg.stage == DG_STAGE_ADULT)      { dg.stage = DG_STAGE_TEEN;  dg.age = DG_CHILD_SECONDS; }
-  else if (dg.stage == DG_STAGE_TEEN)  { dg.stage = DG_STAGE_CHILD; dg.age = DG_BABY_SECONDS; }
-  else if (dg.stage == DG_STAGE_CHILD) { dg.stage = DG_STAGE_BABY;  dg.age = DG_EGG_SECONDS; }
-  dg.sick = false; dg.dis = DG_DIS_NONE; dg.phase = DG_PHASE_NONE;
-  dg.diseaseSec = 0; dg.treatSec = 0; dg.riskSec = 0;
-  dg.health = dgClamp((int)dg.health + 300);
-  dg.hygiene = DG_STAT_MAX;
-  dg.poops = 0;
-  dgSay("出院了 状态回退一阶");
-}
+// ------------------------------------------------------------ tick
+static uint32_t dgLastTickMs = 0;
 
-// 时间推进。所有衰减都按「秒」直接算，避免逐帧累加丢精度。
-// 上游是按 age 前后差值算的（rate_delta），效果一样但更耐得住长时间跳变。
-static void dgApplyElapsed(uint32_t sec) {
-  if (sec == 0) return;
-  const uint32_t before = dg.age;
-  dg.age += sec;
-
-  if (dg.stage == DG_STAGE_EGG) {
-    uint64_t prog = (uint64_t)dg.age * DG_STAT_MAX / DG_EGG_SECONDS;
-    dg.hatch = prog > DG_STAT_MAX ? DG_STAT_MAX : (uint16_t)prog;
-  } else if (dg.asleep) {
-    dg.energy = dgClamp((int)dg.energy + (int)(sec * DG_ENERGY_SLEEP / 60));
-    dg.hunger = dgClamp((int)dg.hunger - (int)(sec * DG_HUNGER_AWAKE / 60));
-    dg.hygiene = dgClamp((int)dg.hygiene - (int)(sec * DG_HYGIENE_AWAKE / 60));
-    bool restful = !dg.sick && dg.hunger >= DG_SLEEP_MIN_HUNGER &&
-                   dg.hygiene >= DG_SLEEP_MIN_HYGIENE && dg.poops <= DG_SLEEP_MAX_POOPS;
-    if (restful) dg.happiness = dgClamp((int)dg.happiness + (int)(sec * DG_HAPPY_SLEEP / 60));
-  } else {
-    dg.hunger    = dgClamp((int)dg.hunger    - (int)(sec * DG_HUNGER_AWAKE / 60));
-    dg.happiness = dgClamp((int)dg.happiness - (int)(sec * DG_HAPPY_AWAKE / 60));
-    dg.energy    = dgClamp((int)dg.energy    - (int)(sec * DG_ENERGY_AWAKE / 60));
-    dg.hygiene   = dgClamp((int)dg.hygiene   - (int)(sec * DG_HYGIENE_AWAKE / 60));
-    // 三项都在舒适线以上、没病没虚弱 → 开心缓慢回血（上游"自主满足"）
-    if (!dg.sick && dg.hunger >= DG_COMFORT_MIN &&
-        dg.hygiene >= DG_COMFORT_MIN && dg.health >= DG_COMFORT_MIN) {
-      dg.happiness = dgClamp((int)dg.happiness + (int)(sec * DG_HAPPY_COMFORT / 60));
-    }
-    // 离线追赶时给三项地板，别让"关了机一夜"直接把宠物逼到生病线以下
-    if (sec >= DG_OFFLINE_CATCHUP && !dg.sick) {
-      if (dg.hunger  < DG_OFFLINE_HUNGER_FLOOR)  dg.hunger  = DG_OFFLINE_HUNGER_FLOOR;
-      if (dg.hygiene < DG_OFFLINE_HYGIENE_FLOOR) dg.hygiene = DG_OFFLINE_HYGIENE_FLOOR;
-      if (dg.health  < DG_OFFLINE_HEALTH_FLOOR)  dg.health  = DG_OFFLINE_HEALTH_FLOOR;
-    }
-    // 便便：累计时间跨过阶段间隔就 +1 份，最多 4 份
-    if (dg.stage != DG_STAGE_EGG && dg.poops < DG_POOP_MAX) {
-      uint32_t interval = dgPoopInterval(dg.stage);
-      uint32_t t = (uint32_t)dg.poopTimer + sec;
-      while (t >= interval && dg.poops < DG_POOP_MAX) { t -= interval; dg.poops++; }
-      dg.poopTimer = (uint16_t)(t > 65535 ? 65535 : t);
-    }
-  }
-
-  // ---- 疾病 ----
-  if (dg.sick) {
-    dg.diseaseSec = (uint16_t)(dg.diseaseSec + sec > 65535 ? 65535 : dg.diseaseSec + sec);
-    dg.health = dgClamp((int)dg.health - (int)(sec * DG_DISEASE_ACTIVE_LOSS / 60));
-    if (dg.phase == DG_PHASE_TREATING) {
-      dg.treatSec = (uint16_t)(dg.treatSec + sec > 65535 ? 65535 : dg.treatSec + sec);
-      if (dg.treatSec >= DG_DISEASE_TREAT_SECONDS) {
-        dgCure();                       // 药对路：5 分钟后复查痊愈
-      }
-    } else if (dg.phase == DG_PHASE_HOSPITAL) {
-      dg.treatSec = (uint16_t)(dg.treatSec + sec > 65535 ? 65535 : dg.treatSec + sec);
-      if (dg.treatSec >= DG_HOSPITAL_SECONDS) dgDischarge();
-    } else if (dg.hygiene < DG_DISEASE_TRIGGER_HYGIENE && dg.health < 120) {
-      // 既脏又虚，扛不住 → 直接送医（上游也是这条兜底）
-      dgHospitalize();
-    }
-  } else if (dg.stage != DG_STAGE_EGG) {
-    // 持续风险判据：健康 <160 / 便便 4 份 / (卫生 <70 且 失误 >=3)，且维持 30 分钟才发作
-    bool trigger = dg.health < DG_DISEASE_TRIGGER_HEALTH ||
-                   dg.poops >= DG_POOP_MAX ||
-                   (dg.hygiene < DG_DISEASE_TRIGGER_HYGIENE &&
-                    dg.careMistakes >= DG_DISEASE_TRIGGER_MISTAKES);
-    if (trigger) {
-      dg.riskSec += sec;
-      if (dg.riskSec >= DG_DISEASE_RISK_SECONDS) { dg.riskSec = 0; dgBeginDisease(); }
-    } else {
-      dg.riskSec = 0;
-    }
-  }
-  // 需要照料却没管：每 10 分钟记一次失误（上游 neglect_seconds / 600）
-  bool urgent = dg.hunger < 100 || dg.hygiene < 120 ||
-                dg.poops >= DG_POOP_URGENT || dg.health < DG_DISEASE_TRIGGER_HEALTH;
-  if (!dg.asleep && urgent && dg.phase != DG_PHASE_HOSPITAL) {
-    dg.neglect = (uint16_t)(dg.neglect + sec > 65535 ? 65535 : dg.neglect + sec);
-    uint16_t m = (uint16_t)(dg.neglect / DG_CARE_MISTAKE_INTERVAL);
-    if (m > dg.careMistakes) dg.careMistakes = m;
-  } else if (!urgent) {
-    dg.neglect = 0;
-  }
-
-  // ---- 成长 ----
-  uint8_t st = dgStageForAge(dg.age);
-  if (st > dg.stage) {
-    dg.stage = st;
-    if (st == DG_STAGE_BABY) { dgSay("孵化啦"); dgFxKind = 1; dgFxMs = millis() + 1800; }
-    else if (st == DG_STAGE_ADULT) { dgSay("长成团子王"); dgFxKind = 1; dgFxMs = millis() + 1800; }
-    else { dgSay("进化了"); dgFxKind = 1; dgFxMs = millis() + 1500; }
-  }
-  if (dg.stage >= DG_STAGE_TEEN) dgChoosePath();
-  (void)before;
-}
-
-// 主循环里每秒推一次
 static void dgTick() {
   uint32_t now = millis();
-  if (dgLastMs == 0) { dgLastMs = now; return; }
-  uint32_t dt = now - dgLastMs;
-  if (dt < 1000) return;
-  dgLastMs = now;
-  if (dt > 60000) dt = 1000;      // 主循环卡了（TLS/音频），只记 1s，剩下靠墙钟补
-  dgApplyElapsed(dt / 1000);
-  dgDirty = true;
-  if (now - dgSaveMs > 60000) dgSave();
+  if (dgLastTickMs == 0) { dgLastTickMs = now; return; }
+  uint32_t dt = (now - dgLastTickMs) / 1000;
+  if (dt == 0) return;
+  dgLastTickMs += dt * 1000;
+  if (dt > 120) dt = 120;          // 单次最多补 2 分钟，避免一次跳太多
+
+  pet_tick_result_t r;
+  pet_tick(&dg, dt, &r);
+  farm_advance(&dgFarm, dt, (pet_stage_t)dg.stage);   // 作物按同一时钟长，与选中哪只宠物无关
+  if (r.hatched)         dgSay("孵出来了");
+  else if (r.evolved)    dgSay("长大了一阶");
+  else if (r.recovered)  dgSay("痊愈了");
+  else if (r.became_sick) dgSay("有点不舒服");
 }
 
-// ------------------------------------------------------------ 动作
-static void dgFeed() {
-  if (dg.phase == DG_PHASE_HOSPITAL) { dgSay("在住院"); return; }
-  if (dg.asleep) { dgSay("先叫醒它"); return; }
-  if (dg.stage == DG_STAGE_EGG) { dgSay("蛋还吃不了"); return; }
-  if (dg.hunger >= 950) { dgSay("吃不下了"); return; }
-  uint16_t before = dg.hunger;
-  dg.hunger    = dgClamp((int)dg.hunger + 300);
-  dg.happiness = dgClamp((int)dg.happiness + 35);
-  dg.health    = dgClamp((int)dg.health + 10);
-  dg.energy    = dgClamp((int)dg.energy + 40);
-  dg.weight    = dgClamp((int)dg.weight + 1, 999);
-  // 吃进去的量会推进消化计时：吃得越多排便越早（上游 pet_note_food_consumed）
-  uint16_t gained = dg.hunger > before ? (uint16_t)(dg.hunger - before) : 0;
-  if (gained && dg.stage != DG_STAGE_EGG) {
-    uint32_t interval = dgPoopInterval(dg.stage);
-    uint32_t pressure = (uint32_t)gained * 4u;
-    uint32_t t = (uint32_t)dg.poopTimer + pressure;
-    if (t > interval - 1) t = interval - 1;
-    dg.poopTimer = (uint16_t)t;
+// ------------------------------------------------------------ 后台推进
+// 上班 / 旅行是「挂机」活动，用户不可能一直停在宠物页等着。主循环每秒调一次
+// （内部按秒节流），只推进这两件与页面无关的事；宠物自身的七项仍然只在宠物页
+// 可见时衰减（v3.3 以来的手感），离线由 dg.ts 的追赶补上。
+static void dgBgTick() {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (!last) { last = now; return; }
+  uint32_t dt = (now - last) / 1000;
+  if (!dt) return;
+  last += dt * 1000;
+  if (dt > 120) dt = 120;
+  bool dirty = false;
+  if (dgWork.status == WORK_STATUS_WORKING &&
+      work_tick(&dgWork, &dg, dt)) { dgSay("下班了 记得领工资"); dirty = true; }
+  if (dgTravel.active &&
+      travel_tick(&dgTravel, dt)) { dgSay("回到房间了"); dirty = true; }
+  if (dirty) dgSave();
+}
+
+// ------------------------------------------------------------ 动作结果 -> 文案
+static void dgSayResult(pet_action_result_t r) {
+  switch (r) {
+    case PET_ACTION_OK:            break;
+    case PET_ACTION_FULL:          dgSay("已经吃饱了"); break;
+    case PET_ACTION_ASLEEP:        dgSay("睡着了叫不醒"); break;
+    case PET_ACTION_TOO_TIRED:     dgSay("太累了 先睡会儿"); break;
+    case PET_ACTION_ALREADY_CLEAN: dgSay("已经很干净"); break;
+    case PET_ACTION_RECOVERING:    dgSay("正在恢复"); break;
+    case PET_ACTION_NOT_SICK:      dgSay("没有生病"); break;
+    default: break;
   }
-  dg.careScore = dgClamp((int)dg.careScore + 6);
-  dgSay("吃得好饱");
-  dgFxKind = 3; dgFxMs = millis() + 1200;
 }
-static void dgClean() {
-  if (dg.phase == DG_PHASE_HOSPITAL) { dgSay("在住院"); return; }
-  if (dg.stage == DG_STAGE_EGG) { dgSay("蛋不用洗"); return; }
-  if (dg.asleep) { dgSay("先叫醒它"); return; }
-  if (dg.hygiene >= 980 && dg.poops == 0) { dgSay("已经很干净"); return; }
-  bool hadPoop = dg.poops > 0;          // 先记下来：下面清零后就没法判断了
-  dg.hygiene = DG_STAT_MAX;
-  dg.poops = 0; dg.poopTimer = 0; dg.neglect = 0;
-  dg.happiness = dgClamp((int)dg.happiness + 25);
-  dg.health    = dgClamp((int)dg.health + 70);
-  dg.careScore = dgClamp((int)dg.careScore + 10);
-  dgSay(hadPoop ? "扫干净啦" : "洗得香喷喷");
-  dgFxKind = 2; dgFxMs = millis() + 1400;
+
+static void dgFeed()       { pet_action_result_t r = pet_feed(&dg, false);
+                             dgSayResult(r); if (r == PET_ACTION_OK) dgSay("吃得很开心"); }
+static void dgClean()      { dgSayResult(pet_clean(&dg)); }
+static void dgPet()        { dgSayResult(pet_pet_pet(&dg)); }
+static void dgToggleSleep(){ dgSayResult(pet_toggle_sleep(&dg)); }
+static void dgTreat(int med) { pet_treat(&dg, (pet_medicine_t)med); }
+
+// ------------------------------------------------------------ 背包喂食 / 职业
+// 上游：基础喂食 pet_feed() 免费但只有饱腹；库存食物走 pet_food_feed()，
+// 带偏好判定（爱吃的加成、不爱吃会拒），是商店的出口。
+static void dgFeedFood(pet_food_t f) {
+  bool liked = false;                     // 上游回填：是不是它现在最想吃的那口
+  pet_food_result_t r = pet_food_feed(&dg, &dgFood, f, &liked);
+  switch (r) {
+    case PET_FOOD_RESULT_OK:
+      dgSay(liked ? "正是想吃的" : "吃完了");
+      break;
+    case PET_FOOD_RESULT_NO_STOCK:     dgSay("包里没有这个"); break;
+    case PET_FOOD_RESULT_FULL:         dgSay("已经吃饱了");   break;
+    case PET_FOOD_RESULT_ASLEEP:       dgSay("睡着了不张嘴"); break;
+    case PET_FOOD_RESULT_HOSPITALIZED: dgSay("在住院呢");     break;
+    case PET_FOOD_RESULT_REFUSED:      dgSay("这个不爱吃");   break;
+    default:                           dgSay("喂不了");       break;
+  }
 }
-static void dgPet() {
-  if (dg.phase == DG_PHASE_HOSPITAL) { dgSay("在住院"); return; }
-  if (dg.asleep) { dgSay("睡得很香"); return; }
-  if (dg.stage == DG_STAGE_EGG) {
-    dg.hatch = dgClamp((int)dg.hatch + 140);
-    dg.happiness = dgClamp((int)dg.happiness + 20);
-    if (dg.hatch >= DG_STAT_MAX) { dg.age = DG_EGG_SECONDS; dg.stage = DG_STAGE_BABY; dgSay("孵化啦"); }
-    else dgSay("蛋在动");
+
+// ------------------------------------------------------------ 小菜园
+// 上游 farm.c：8 块地按阶段解锁（2/4/6/8），浇水/除草/除虫都要花金币，
+// 收成给作物和金币。这里只做动作转发 + 中文结果文案。
+static const char *dgFarmResultText(farm_result_t r) {
+  switch (r) {
+    case FARM_RESULT_OK:               return "好了";
+    case FARM_RESULT_LOCKED:           return "这块地还没解锁";
+    case FARM_RESULT_NOT_EMPTY:        return "已经种上了";
+    case FARM_RESULT_EMPTY:            return "这块地是空的";
+    case FARM_RESULT_NOT_READY:        return "还没熟";
+    case FARM_RESULT_NO_COINS:         return "金币不够";
+    case FARM_RESULT_ALREADY_WATERED:  return "已经浇过了";
+    case FARM_RESULT_ALREADY_FERTILIZED: return "已经施过肥";
+    case FARM_RESULT_NEEDS_CARE:       return "先除草除虫";
+    case FARM_RESULT_NOT_NEEDED:       return "现在不需要";
+    case FARM_RESULT_NO_FERTILIZER:    return "没有肥料";
+    default:                           return "不行";
+  }
+}
+
+static void dgFarmPlant(uint8_t plot, farm_crop_t crop) {
+  uint16_t coins = dg.coins;
+  farm_result_t r = farm_plant(&dgFarm, plot, crop, (pet_stage_t)dg.stage, &coins);
+  dg.coins = coins;
+  if (r == FARM_RESULT_OK) {
+    char b[40];
+    snprintf(b, sizeof(b), "种下%s", DG_CROP_CN[crop]);
+    dgSay(b);
   } else {
-    dg.happiness = dgClamp((int)dg.happiness + 90);
-    dg.careScore = dgClamp((int)dg.careScore + 8);
-    dgSay("好开心");
+    dgSay(dgFarmResultText(r));
   }
-  dgFxKind = 1; dgFxMs = millis() + 1200;
 }
-static void dgToggleSleep() {
-  if (dg.phase == DG_PHASE_HOSPITAL) { dgSay("在住院"); return; }
-  if (dg.stage == DG_STAGE_EGG) { dgSay("蛋还在孵"); return; }
-  if (!dg.asleep) {
-    if (dg.hunger < DG_SLEEP_MIN_HUNGER)  { dgSay("太饿了 先喂点"); return; }
-    if (dg.hygiene < DG_SLEEP_MIN_HYGIENE || dg.poops > DG_SLEEP_MAX_POOPS) {
-      dgSay("先清洁一下"); return;
+
+static void dgFarmHarvest(uint8_t plot) {
+  uint16_t coins = dg.coins;
+  farm_result_t r = farm_harvest(&dgFarm, plot, (pet_stage_t)dg.stage, &coins);
+  dg.coins = coins;
+  if (r == FARM_RESULT_OK) {
+    char b[40];
+    snprintf(b, sizeof(b), "收了%s", DG_CROP_CN[dgFarm.plots[plot].crop]);
+    dgSay(b);
+  } else {
+    dgSay(dgFarmResultText(r));
+  }
+}
+
+static void dgFarmHarvestAll() {
+  int n = 0;
+  uint16_t coins = dg.coins;
+  for (int i = 0; i < FARM_PLOT_COUNT; i++) {
+    if ((int)i >= (int)farm_plot_limit((pet_stage_t)dg.stage)) break;
+    if (farm_plot_ready(&dgFarm.plots[i])) {
+      if (farm_harvest(&dgFarm, (uint8_t)i, (pet_stage_t)dg.stage, &coins) == FARM_RESULT_OK) n++;
     }
-    dg.asleep = true; dgSay("睡着了");
+  }
+  dg.coins = coins;
+  if (n) { char b[32]; snprintf(b, sizeof(b), "收了%d 块地", n); dgSay(b); }
+  else   dgSay("没有能收的");
+}
+
+// 点一块地：按当前状态决定做什么（空地不在这里处理，要先进种子页）
+static void dgFarmTapPlot(uint8_t plot) {
+  farm_plot_t *p = &dgFarm.plots[plot];
+  uint16_t coins = dg.coins;
+  farm_result_t r;
+  const char *done;
+  if (farm_plot_ready(p))                     { dgFarmHarvest(plot); return; }
+  if (p->flags & FARM_PLOT_FLAG_PESTS)        { r = farm_clear_pests(&dgFarm, plot, &coins); done = "虫子清掉了"; }
+  else if (p->flags & FARM_PLOT_FLAG_WEEDS)   { r = farm_clear_weeds(&dgFarm, plot, &coins); done = "杂草拔掉了"; }
+  else if (!(p->flags & FARM_PLOT_FLAG_WATERED)) { r = farm_water(&dgFarm, plot, (pet_stage_t)dg.stage, &coins); done = "浇好水了"; }
+  else                                        { dgSay("长得挺好 等等吧"); return; }
+  dg.coins = coins;
+  dgSay(r == FARM_RESULT_OK ? done : dgFarmResultText(r));
+}
+
+static void dgCareerAssign(pet_career_t c) {
+  if (!pet_career_available(&dg)) { dgSay("还太小 长大再选"); return; }
+  if (pet_career_assign(&dg, c, false)) {
+    char b[32];
+    snprintf(b, sizeof(b), "现在是%s", DG_CAREER_CN[c]);
+    dgSay(b);
   } else {
-    dg.asleep = false; dgSay("醒啦");
-  }
-}
-// 治疗：三选一，选对才治得好。上游是「诊断 -> 选药 -> 等待 -> 复查」，这里保留选药与等待，
-// 把「诊断」换成症状描述（屏上直接读），因为圆屏上没有足够的按钮位置再开一页诊所。
-static void dgTreat(uint8_t medicine) {
-  if (!dg.sick) { dgSay("它没生病"); return; }
-  if (dg.phase == DG_PHASE_HOSPITAL) { dgSay("医生在管"); return; }
-  if (dg.phase == DG_PHASE_TREATING) { dgSay("药效还没上来"); return; }
-  if (medicine == (uint8_t)dg.dis) {
-    dg.phase = DG_PHASE_TREATING;
-    dg.treatSec = 0;
-    dgSay("吃对药了 等一会");
-  } else {
-    dg.failedTreat++;
-    dg.health = dgClamp((int)dg.health - 40);
-    dg.happiness = dgClamp((int)dg.happiness - 30);
-    dgSay("吃错药了 更难受");
-    if (dg.failedTreat >= 2) dgHospitalize();
+    dgSay("换不了");
   }
 }
 
-// 渲染与交互见 pet_ui.h（1:1 使用上游像素素材）
-
-// ============================================================
-//  串口命令 + 初始化
-//  DANGO / DANGOFEED / DANGOCLEAN / DANGOPET / DANGOSLEEP
-//  DANGOSTAGE <0..4> / DANGOSICK <0..3> / DANGOCURE / DANGORESET
-// ============================================================
-static void dgCmd(const String &cmd) {
-  if (cmd == "DANGO" || cmd == "PETDANGO") {
-    Serial.printf("[DG] stage=%s path=%s age=%lus H%d P%d E%d C%d HP%d D%d S%d\n",
-                  DG_STAGE_CN[dg.stage], DG_PATH_CN[dg.path], (unsigned long)dg.age,
-                  dg.hunger, dg.happiness, dg.energy, dg.hygiene, dg.health,
-                  dg.discipline, dg.strength);
-    Serial.printf("[DG] asleep=%d sick=%d(%s phase=%d) poops=%d weight=%d care=%d mis=%d risk=%us\n",
-                  (int)dg.asleep, (int)dg.sick, DG_DIS_CN[dg.dis], (int)dg.phase,
-                  dg.poops, dg.weight, dg.careScore, dg.careMistakes, (unsigned)dg.riskSec);
-    return;
-  }
-  if (cmd == "DANGOFEED")  { dgFeed();  dgSave(); render(); return; }
-  if (cmd == "DANGOCLEAN") { dgClean(); dgSave(); render(); return; }
-  if (cmd == "DANGOPET")   { dgPet();   dgSave(); render(); return; }
-  if (cmd == "DANGOSLEEP") { dgToggleSleep(); dgSave(); render(); return; }
-  if (cmd.startsWith("DANGOSTAGE ")) {
-    int s = cmd.substring(11).toInt();
-    if (s < 0 || s >= DG_STAGE_N) { Serial.println("[DG] stage out of range"); return; }
-    dg.stage = (uint8_t)s;
-    dg.age = (s == DG_STAGE_EGG) ? 0 : (s == DG_STAGE_BABY) ? DG_EGG_SECONDS :
-             (s == DG_STAGE_CHILD) ? DG_BABY_SECONDS : (s == DG_STAGE_TEEN) ?
-             DG_CHILD_SECONDS : DG_TEEN_SECONDS;
-    dg.hatch = DG_STAT_MAX;
-    dgSave(); render();
-    Serial.printf("[DG] stage forced -> %s\n", DG_STAGE_CN[dg.stage]);
-    return;
-  }
-  if (cmd.startsWith("DANGOSICK ")) {
-    int d = cmd.substring(10).toInt();
-    if (d <= 0 || d >= DG_DIS_N) { dg.sick = false; dg.dis = 0; dg.phase = 0; }
-    else { dg.sick = true; dg.dis = (uint8_t)d; dg.phase = DG_PHASE_ACTIVE; dg.diseaseSec = 0; }
-    dgSave(); render();
-    Serial.printf("[DG] sick=%d type=%s\n", (int)dg.sick, DG_DIS_CN[dg.dis]);
-    return;
-  }
-  if (cmd == "DANGOCURE") { dgCure(); dgSave(); render(); Serial.println("[DG] cured"); return; }
-  if (cmd == "DANGORESET") { dgReset(); render(); Serial.println("[DG] reset, new egg"); return; }
+// ------------------------------------------------------------ 时间（RTC/NTP 未对时返回 0）
+// 上游三个模块（工作/占卜/每日限制）都以「本地时间 + 日序号」为节拍，
+// 本机时间来源只有 esp32 的 time()，没联网时是 1970，所有判定都要先挡住。
+static uint32_t dgEpoch() {
+  time_t t = time(nullptr);
+  return t > 1600000000 ? (uint32_t)t : 0;
 }
 
+static bool dgNowTm(struct tm *out) {
+  time_t t = time(nullptr);
+  if (t < 1600000000) return false;
+  localtime_r(&t, out);
+  return true;
+}
+
+// ------------------------------------------------------------ 工作中心
+// 上游规则一条不改：成年 + 职业 5 级 + auto_work 打开 + 工作日 + 上班时段内。
+// 本机只有一块屏，所以「上班中」直接把剩余秒数画在圆里，领钱也在这页。
+static pet_career_t dgWorkCareer() { return pet_career_get(&dg); }
+
+static int dgWorkReady() {
+  struct tm lt;
+  if (!dgNowTm(&lt)) return WORK_READY_INVALID;
+  return (int)work_check_start(&dgWork, &dg, dgWorkCareer(),
+                               (time_t)dgEpoch(), &lt);
+}
+
+static void dgWorkStart() {
+  struct tm lt;
+  if (!dgNowTm(&lt)) { dgSay("先联网对时"); return; }
+  work_start_result_t r =
+      work_start(&dgWork, &dg, dgWorkCareer(), (time_t)dgEpoch(), &lt);
+  switch (r) {
+    case WORK_START_OK:            dgSay("上班去了");      break;
+    case WORK_START_LOCKED:        dgSay("要成年且职业5级"); break;
+    case WORK_START_NOT_SCHEDULED: dgSay("不在上班时段");   break;
+    case WORK_START_BUSY:          dgSay("还在上班呢");     break;
+    default:                       dgSay(DG_WORK_READY_CN(dgWorkReady())); break;
+  }
+}
+
+// 领工资：上游在 work_tick 结算那一刻就把钱打进 pet->coins 了，
+// 这里只是把 REPORT 状态收掉，让画面回到可上班。
+static void dgWorkClaim() {
+  if (dgWork.status != WORK_STATUS_REPORT) return;
+  char b[40];
+  snprintf(b, sizeof(b), "工资 %d 金币", dgWork.last_salary);
+  work_dismiss_report(&dgWork);
+  dgSay(b);
+}
+
+// ------------------------------------------------------------ 旅行
+static void dgTravelStart(uint8_t dest, uint8_t supply) {
+  uint32_t seed = dgEpoch() ^ (uint32_t)millis() ^ ((uint32_t)dest << 16);
+  travel_start_result_t r = travel_start(&dgTravel, &dg, dest, supply, seed);
+  switch (r) {
+    case TRAVEL_START_OK:           dgSay("出发了");         break;
+    case TRAVEL_START_BUSY:         dgSay("还在外面");       break;
+    case TRAVEL_START_LOCKED:       dgSay("长大一点才能去"); break;
+    case TRAVEL_START_NOT_READY:    dgSay("现在去不了");     break;
+    case TRAVEL_START_NOT_ENOUGH:   dgSay("金币不够");       break;
+    case TRAVEL_START_TOO_TIRED:    dgSay("太累了 先睡会儿"); break;
+    default:                        dgSay("出发失败");       break;
+  }
+}
+
+static void dgTravelCollect() {
+  pet_game_reward_t rw;
+  if (travel_collect(&dgTravel, &dg, &rw)) {
+    pet_apply_game_reward(&dg, &rw);
+    char b[48];
+    snprintf(b, sizeof(b), "带回 %d 金币", rw.coins);
+    dgSay(b);
+  }
+  travel_dismiss_report(&dgTravel);
+}
+
+static void dgTravelRecall() {
+  if (travel_end_early(&dgTravel)) dgSay("把它叫回来了");
+}
+
+// ------------------------------------------------------------ 占卜（求签 / 掷骰 / 起卦）
+static uint32_t dgDivDay() {
+  struct tm lt;
+  if (!dgNowTm(&lt)) return 0;
+  return divination_day_key_from_tm(&lt);
+}
+
+static void dgDivSyncDay() {
+  uint32_t day = dgDivDay();
+  if (day) divination_sync_day(&dgDiv, dgEpoch(), day);
+}
+
+static bool dgDivDraw(uint8_t focus) {
+  uint32_t day = dgDivDay();
+  if (!day) { dgSay("先联网对时"); return false; }
+  uint32_t seed = divination_result_seed((uint32_t)millis() ^ dg.age_seconds,
+                                         dgEpoch(), day, 0);
+  if (!divination_perform_draw_focused(&dgDiv, seed, focus, dgEpoch(), day)) {
+    dgSay("今天已经求过签了");
+    return false;
+  }
+  return true;
+}
+
+static void dgDivRoll() {
+  uint32_t day = dgDivDay();
+  if (!day) { dgSay("先联网对时"); return; }
+  bool paid = false;
+  uint32_t seed = divination_result_seed((uint32_t)millis(), dgEpoch(), day, 2);
+  if (!divination_roll_dice(&dgDiv, seed, dgEpoch(), day, &paid)) {
+    dgSay("今天的次数用完了");
+    return;
+  }
+  if (paid) dgSay("花 15 金币再掷一次");
+}
+
+// 起卦：六爻各掷一次，6/8 阴、7/9 阳，值直接进 divination_commit_hexagram。
+static void dgDivCast() {
+  uint32_t day = dgDivDay();
+  if (!day) { dgSay("先联网对时"); return; }
+  uint8_t values[DIVINATION_HEX_LINES];
+  uint32_t s = (uint32_t)millis() * 2654435761u ^ dgEpoch();
+  for (int i = 0; i < DIVINATION_HEX_LINES; i++) {
+    s = s * 1664525u + 1013904223u;
+    values[i] = (uint8_t)(6 + ((s >> 13) & 3));   // 6/7/8/9
+  }
+  if (!divination_commit_hexagram(&dgDiv, values, 0, dgEpoch(), day)) {
+    dgSay("今天已经起过卦了");
+  }
+}
+// ------------------------------------------------------------ 初始化（读档 + 离线追赶）
 static void dgInit() {
-  Preferences p;
   bool ok = false;
-  if (p.begin("rcfg", true)) {
-    if (p.getBytesLength("petdan") == sizeof(dg)) {
-      p.getBytes("petdan", &dg, sizeof(dg));
-      ok = (dg.magic == DG_MAGIC && dg.ver == 1);
-    }
-    p.end();
+  uint32_t ts = 0;
+  dgPrefs.begin("rcfg", false);
+  size_t n = dgPrefs.getBytesLength("dg.st");
+  if (n == sizeof(dg)) {
+    dgPrefs.getBytes("dg.st", &dg, sizeof(dg));
+    ok = pet_state_valid(&dg);
   }
-  if (!ok) { dgReset(); Serial.println("[DG] no save -> new egg"); }
-  // 离线追赶：关机期间照常成长/掉状态，但上限 7 天，别让一块摆了半年的板子回来直接病危
-  uint32_t nowE = (uint32_t)time(nullptr);
-  if (dg.lastEpoch && nowE > dg.lastEpoch) {
-    uint32_t gap = nowE - dg.lastEpoch;
-    if (gap > 60) {
-      if (gap > 7u * 86400u) gap = 7u * 86400u;
-      dgApplyElapsed(gap);
-      Serial.printf("[DG] offline %lus applied\n", (unsigned long)gap);
+  ts = dgPrefs.getUInt("dg.ts", 0);
+  if (dgPrefs.getBytesLength("dg.fd") == sizeof(dgFood))
+    dgPrefs.getBytes("dg.fd", &dgFood, sizeof(dgFood));
+  else
+    pet_food_state_default(&dgFood);
+  if (dgPrefs.getBytesLength("dg.fm") == sizeof(dgFarm) &&
+      farm_state_valid(&dgFarm))
+    dgPrefs.getBytes("dg.fm", &dgFarm, sizeof(dgFarm));
+  else
+    farm_state_default(&dgFarm);
+  // 工作/旅行/占卜：块结构带内部一致性字段，读到假数据一律回默认，别信 size。
+  if (dgPrefs.getBytesLength("dg.wk") == sizeof(dgWork))
+    dgPrefs.getBytes("dg.wk", &dgWork, sizeof(dgWork));
+  if (!work_state_valid(&dgWork)) work_state_default(&dgWork);
+  if (dgPrefs.getBytesLength("dg.tv") == sizeof(dgTravel))
+    dgPrefs.getBytes("dg.tv", &dgTravel, sizeof(dgTravel));
+  if (!travel_state_valid(&dgTravel)) travel_state_default(&dgTravel);
+  if (dgPrefs.getBytesLength("dg.dv") == sizeof(dgDiv))
+    dgPrefs.getBytes("dg.dv", &dgDiv, sizeof(dgDiv));
+  if (!divination_state_valid(&dgDiv)) divination_state_default(&dgDiv);
+  dgPrefs.end();
+
+  // 上游文案中英双语，本机全中文屏，强制 ZH（不给设置项：屏幕就这么大）。
+  i18n_set_language(APP_LANGUAGE_ZH);
+
+  if (!ok) {
+    pet_state_new(&dg, PET_PATH_BALANCED);
+    pet_food_state_default(&dgFood);
+    farm_state_default(&dgFarm);
+    Serial.printf("[DG] new pet: stage=%d path=%d size=%u\n",
+                  dg.stage, dg.path, (unsigned)sizeof(dg));
+    dgLastTickMs = millis();
+    return;
+  }
+
+  // 离线追赶：按墙钟补算。上限 7 天，超过按 7 天算（否则一开机就全死）
+  time_t now = time(nullptr);
+  if (now > 1600000000 && ts > 1600000000 && (uint32_t)now > ts) {
+    uint32_t gap = (uint32_t)now - ts;
+    if (gap > 7u * 86400u) gap = 7u * 86400u;
+    if (gap > 10) {
+      pet_tick_result_t r;
+      pet_tick(&dg, gap, &r);
+      Serial.printf("[DG] offline catch-up %us -> hunger=%d happiness=%d\n",
+                    (unsigned)gap, dg.hunger, dg.happiness);
     }
   }
-  dg.lastEpoch = nowE;
-  dgLastMs = millis();
-  dgSaveMs = millis();
-  Serial.printf("[DG] dango ready: %s age=%lus H%d P%d E%d C%d HP%d\n",
-                DG_STAGE_CN[dg.stage], (unsigned long)dg.age,
-                dg.hunger, dg.happiness, dg.energy, dg.hygiene, dg.health);
+  dgLastTickMs = millis();
+  Serial.printf("[DG] loaded: stage=%d age=%us hunger=%d coins=%d\n",
+                dg.stage, (unsigned)dg.age_seconds, dg.hunger, dg.coins);
 }
 
+// ------------------------------------------------------------ 串口命令
+static void dgCmd(const String &line) {
+  String up = line; up.trim(); up.toUpperCase();
+  if (up == "DANGO") {
+    Serial.printf("[DG] stage=%d(%s) path=%d age=%us hunger=%d happy=%d energy=%d "
+                  "hygiene=%d health=%d disc=%d str=%d coins=%d poops=%d sick=%d "
+                  "phase=%d treat=%us weight=%d\n",
+                  dg.stage, DG_STAGE_CN[dg.stage > 4 ? 4 : dg.stage], dg.path,
+                  (unsigned)dg.age_seconds, dg.hunger, dg.happiness, dg.energy,
+                  dg.hygiene, dg.health, dg.discipline, dg.strength, dg.coins,
+                  dg.poops, dg.sick, dg.disease_phase, (unsigned)dg.treatment_seconds,
+                  dg.weight);
+    return;
+  }
+  if (up == "DANGOFEED")  { dgFeed();        dgSave(); render(); Serial.println("[DG] feed");  return; }
+  if (up == "DANGOCLEAN") { dgClean();       dgSave(); render(); Serial.println("[DG] clean"); return; }
+  if (up == "DANGOPET")   { dgPet();         dgSave(); render(); Serial.println("[DG] pet");   return; }
+  if (up == "DANGOSLEEP") { dgToggleSleep(); dgSave(); render(); Serial.println("[DG] sleep"); return; }
+  if (up == "DANGOCURE")  {
+    dg.sick = 0; dg.disease_type = 0; dg.disease_phase = 0;
+    dg.treatment_seconds = 0; dg.failed_treatments = 0;
+    dgSave(); render(); Serial.println("[DG] cured"); return;
+  }
+  if (up == "DANGORESET") {
+    pet_state_new(&dg, PET_PATH_BALANCED); dgSave(); render();
+    Serial.println("[DG] reset to egg"); return;
+  }
+  if (up.startsWith("DANGOSTAGE ")) {
+    int s = up.substring(11).toInt();
+    if (s >= 0 && s <= 4) {
+      dg.stage = (uint8_t)s;
+      if (s == PET_STAGE_EGG) dg.age_seconds = 0;
+      else dg.age_seconds = PET_EGG_SECONDS + 3600u * (uint32_t)s;
+      dgSave(); render();
+      Serial.printf("[DG] stage forced %d\n", s);
+    }
+    return;
+  }
+  if (up.startsWith("DANGOSICK ")) {
+    int d = up.substring(10).toInt();
+    if (d >= 1 && d <= 3) {
+      dg.sick = 1; dg.disease_type = (uint8_t)d;
+      dg.disease_phase = PET_DISEASE_PHASE_ACTIVE;
+      dg.disease_seconds = 0; dg.treatment_seconds = 0; dg.failed_treatments = 0;
+      dgSave(); render();
+      Serial.printf("[DG] sick=%s\n", DG_DIS_CN[d]);
+    }
+    return;
+  }
+  if (up == "DANGOFARM") {
+    Serial.printf("[DG] farm lim=%d ready=%d exp=%u harvests=%u coins=%d\n",
+                  (int)farm_plot_limit((pet_stage_t)dg.stage), (int)farm_ready_count(&dgFarm),
+                  (unsigned)dgFarm.experience, (unsigned)dgFarm.harvests, dg.coins);
+    for (int i = 0; i < FARM_PLOT_COUNT; i++) {
+      farm_plot_t *p = &dgFarm.plots[i];
+      Serial.printf("  plot%d crop=%d(%s) prog=%d%% flags=0x%02X ready=%d\n",
+                    i, p->crop, DG_CROP_CN[p->crop], (int)farm_plot_progress(p),
+                    p->flags, (int)farm_plot_ready(p));
+    }
+    return;
+  }
+  if (up.startsWith("FARMPLANT ")) {          // FARMPLANT <地号> <作物号>
+    int sp = up.indexOf(' ', 10);
+    int plot = up.substring(10, sp).toInt();
+    int crop = up.substring(sp + 1).toInt();
+    if (plot >= 0 && plot < FARM_PLOT_COUNT && crop > 0 && crop < FARM_CROP_COUNT) {
+      dgFarmPlant((uint8_t)plot, (farm_crop_t)crop);
+      dgSave(); render();
+      Serial.printf("[DG] plant plot%d crop%d\n", plot, crop);
+    }
+    return;
+  }
+  if (up == "FARMHARVEST") { dgFarmHarvestAll(); dgSave(); render(); return; }
+
+  // ---- 工作中心 ----
+  if (up == "DANGOWORK") {
+    Serial.printf("[DG] work status=%d career=%d auto=%d remain=%us salary=%d "
+                  "total=%u shifts=%u ready=%d\n",
+                  dgWork.status, dgWork.career, dgWork.auto_work,
+                  (unsigned)dgWork.remaining_seconds, dgWork.last_salary,
+                  (unsigned)dgWork.total_salary, (unsigned)dgWork.shifts_completed,
+                  dgWorkReady());
+    return;
+  }
+  if (up.startsWith("DANGOWORK ")) {          // DANGOWORK ON|OFF
+    dgWork.auto_work = up.endsWith("ON") ? 1 : 0;
+    dgSave(); render();
+    Serial.printf("[DG] auto_work=%d\n", dgWork.auto_work);
+    return;
+  }
+  if (up == "WORKSTART") { dgWorkStart(); dgSave(); render();
+    Serial.printf("[DG] work status=%d remain=%us\n", dgWork.status,
+                  (unsigned)dgWork.remaining_seconds); return; }
+  if (up == "WORKFORCE") {                     // 验收用：跳过班表/时段直接开一班
+    pet_career_t c = dgWorkCareer();
+    const work_schedule_t *sc = work_schedule(c);
+    if (!sc || sc->duration_minutes == 0) { Serial.println("[DG] no career"); return; }
+    dgWork.status = WORK_STATUS_WORKING;
+    dgWork.career = (uint8_t)c;
+    dgWork.performance = 80;
+    dgWork.remaining_seconds = sc->duration_minutes * 60u;
+    dgSave(); render();
+    Serial.printf("[DG] work forced %us\n", (unsigned)dgWork.remaining_seconds);
+    return;
+  }
+  if (up == "WORKDONE") {                      // 把这一班直接跑完，便于验收
+    if (dgWork.status == WORK_STATUS_WORKING) {
+      work_tick(&dgWork, &dg, dgWork.remaining_seconds + 1);
+    }
+    dgSave(); render();
+    Serial.printf("[DG] work status=%d salary=%d coins=%d\n", dgWork.status,
+                  dgWork.last_salary, dg.coins);
+    return;
+  }
+  if (up.startsWith("DANGOMASTER ")) {         // 熟练度直给（验收用）
+    int m = up.substring(12).toInt();
+    if (m < 0) m = 0; if (m > 63) m = 63;
+    dg.accessories = (uint16_t)((dg.accessories & ~PET_CAREER_XP_MASK) |
+                                ((uint16_t)m << PET_CAREER_XP_SHIFT));
+    dgSave(); render();
+    Serial.printf("[DG] mastery=%d level=%d\n", pet_career_mastery(&dg),
+                  pet_career_level(&dg));
+    return;
+  }
+
+  // ---- 旅行 ----
+  if (up == "DANGOTRAVEL") {
+    Serial.printf("[DG] travel active=%d remain=%us dest=%d supply=%d report=%d "
+                  "coins_earned=%u trips=%u photos=%u souvenirs=%u stamps=%u badges=%u\n",
+                  dgTravel.active, (unsigned)dgTravel.remaining_seconds,
+                  dgTravel.destination, dgTravel.supply, dgTravel.report_ready,
+                  (unsigned)dgTravel.coins_earned, (unsigned)dgTravel.trips,
+                  (unsigned)travel_photo_variant_count(&dgTravel),
+                  (unsigned)travel_souvenir_variant_count(&dgTravel),
+                  (unsigned)dgTravel.memory_stamps, (unsigned)dgTravel.travel_badges);
+    return;
+  }
+  if (up.startsWith("TRAVELSTART ")) {         // TRAVELSTART <目的地> <便当>
+    int sp = up.indexOf(' ', 12);
+    int dest = up.substring(12, sp).toInt();
+    int sup  = up.substring(sp + 1).toInt();
+    if (dest >= 0 && dest < TRAVEL_DESTINATION_COUNT && sup >= 0 && sup < TRAVEL_SUPPLY_COUNT) {
+      dgTravelStart((uint8_t)dest, (uint8_t)sup);
+      dgSave(); render();
+      Serial.printf("[DG] travel active=%d remain=%us\n", dgTravel.active,
+                    (unsigned)dgTravel.remaining_seconds);
+    }
+    return;
+  }
+  if (up == "TRAVELDONE") {
+    if (dgTravel.active) travel_tick(&dgTravel, dgTravel.remaining_seconds + 1);
+    dgSave(); render();
+    Serial.printf("[DG] travel report=%d coins=%u\n", dgTravel.report_ready,
+                  (unsigned)travel_reward_coins(&dgTravel));
+    return;
+  }
+
+  // ---- 占卜 ----
+  if (up == "DANGODIV") {
+    Serial.printf("[DG] div draw_day=%u hex_day=%u dice_day=%u fortune=%d focus=%d "
+                  "lucky=%d hex=%d dice=%d/%d/%d free_used=%d\n",
+                  (unsigned)dgDiv.draw_day, (unsigned)dgDiv.hex_day,
+                  (unsigned)dgDiv.dice_day, dgDiv.draw_fortune, dgDiv.draw_focus,
+                  dgDiv.draw_lucky_number, dgDiv.hex_number,
+                  dgDiv.dice_values[0], dgDiv.dice_values[1], dgDiv.dice_values[2],
+                  dgDiv.dice_free_used);
+    return;
+  }
+  if (up == "DIVDRAW")  { dgDivDraw(0); dgSave(); render();
+    Serial.printf("[DG] div fortune=%d sign=%d\n", dgDiv.draw_fortune,
+                  draw_sign_pick(dgDiv.draw_fortune, dgDiv.draw_focus,
+                                 dgDiv.draw_lucky_number)); return; }
+  if (up == "DIVDICE")  { dgDivRoll(); dgSave(); render(); return; }
+  if (up == "DIVCAST")  { dgDivCast(); dgSave(); render();
+    Serial.printf("[DG] div hex=%d\n", dgDiv.hex_number); return; }
+  if (up == "DIVRESET") {
+    divination_state_default(&dgDiv); dgSave(); render();
+    Serial.println("[DG] div reset"); return;
+  }
+  Serial.println("[DG] unknown (DANGO|FEED|CLEAN|PET|SLEEP|CURE|RESET|STAGE n|SICK n|FARM|DANGOFARM)");
+}

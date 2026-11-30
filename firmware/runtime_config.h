@@ -114,9 +114,10 @@ static void cfgHandle(const String &raw) {
     Serial.println("Buddy:    PET | PETDEMO | PETSTATE <0..6> | PETNEXT | PETAPPROVE | PETDENY");
     Serial.println("          PETDIZZY | PETHEART | PETJSON <json>  (raw JSON line also accepted)");
     Serial.println("          WBCLOUD <url> <token> | WBCLOUDOFF | WBCLOUDSTAT | WBCLOUDNOW (WiFi relay)");
-    Serial.println("Gesture:  swipe LEFT/RIGHT on home -> app grid; swipe UP on any app -> home");
-    Serial.println("          home shows ONLY the face picked in Settings (FACE card), not both");
-    Serial.println("          pull DOWN from upper half -> settings on ANY page; push UP in settings -> back");
+    Serial.println("Gesture:  home: LEFT/RIGHT -> app grid, UP -> switch clock face (system layer, no back)");
+    Serial.println("          every other page: ANY swipe = back ONE level (app -> app grid -> home)");
+    Serial.println("          pet page: 12 sub-pages pop one by one (game list -> game, shop -> hub -> home)");
+    Serial.println("          lists (wifi / recorder / library) keep UP/DOWN for paging, L/R still = back");
     Serial.println("No Wi-Fi saved? Settings page (app grid) -> first row WIFI, or serial WIFI. AP command still works.");
     Serial.println("Config changes take effect after REBOOT (or power cycle).");
   } else if (up == "SHOW") {

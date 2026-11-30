@@ -476,33 +476,28 @@ static int ringPermille(int x, int y) {
   return pm < 0 ? 0 : (pm > 1000 ? 1000 : pm);
 }
 
-// ---------------------------------------------------------------- 导航模型（v2.0 起）
-// 除主界面（表盘）外，**所有入口都收进应用中心**，页面之间不再是十字/环形。
-// 手势照手机来（v2.0 用户要求）：
-//   · 表盘     ：左右滑 -> 应用中心          上滑 / 点轴心 -> 换表盘（模拟 <-> 数字，v2.1）
-//   · 应用中心 ：任意方向滑 -> 回表盘
-//   · 任意应用 ：上滑 -> 回表盘（home 手势）；其余方向 -> 回应用中心（上一层）
-// 于是只有三层：表盘 <-> 应用中心 <-> 某个应用；上滑永远是"回桌面"。
-// 表盘上唯一被特殊处理的是上滑 —— 这一层没有 home 可回，正好用来换表盘。
-// 设置页是从哪一页下拉进来的 —— 退出设置要回原页（v2.8 起返回全靠手势，所以要提前声明）
+// ---------------------------------------------------------------- 导航模型（v3.6 重写）
+// 三层：表盘（系统层） <-> 应用中心 <-> 某个应用；应用内部还有子页/浮层。
+//
+// v3.6 用户要求：「只有主界面返回是返回系统，否则默认返回上一级菜单」。
+// 所以**任何方向的手势都只有一个含义：退一层**，不再让上滑直接跳回表盘。
+//   应用里     -> 上一层（设置回来源页 / 配网回设置 / 备忘录回待办或应用中心 / 其余回应用中心）
+//   应用中心   -> 表盘
+//   表盘       -> 已经是系统层，没有上一级：左右滑 = 进应用中心，上滑 = 换表盘（本页局部动作）
+// 页内子状态（宠物 12 个子页、曲库浮层、录音列表、城市浮层……）先由 pollTouch 的
+// "子页优先关闭"分支吃掉一层，走到这里时一定是该页的根。
+// 设置页是从哪一页下拉进来的 —— 退出设置要回原页
 static Page gSettingsFrom = P_ANALOG;
 
 static bool navigate(char dir) {
+  (void)dir;
   Page np = curPage;
-  if (curPage == P_ANALOG) {
-    if (dir == 'L' || dir == 'R') np = P_APPS;
-  } else if (curPage == P_APPS) {
-    np = P_ANALOG;
-  } else if (dir == 'U') {
-    np = P_ANALOG;                 // home：任意应用上滑回表盘
-  } else {
-    // v2.8：页面上的返回键全部撤掉，左右/下滑 = 返回上一层。
-    // 上一层不一定是应用中心：设置来自表盘、配网来自设置、备忘可能来自待办。
-    if      (curPage == P_SETTINGS)                    np = gSettingsFrom;
-    else if (curPage == P_WIFI)                        np = P_SETTINGS;
-    else if (curPage == P_MEMO && gMemoBackToTodo)     np = P_TODO;
-    else                                               np = P_APPS;
-  }
+  if (curPage == P_ANALOG || curPage == P_DIGITAL) return false;   // 主界面 = 系统层，退无可退
+  if (curPage == P_APPS)                          np = P_ANALOG;
+  else if (curPage == P_SETTINGS)                 np = gSettingsFrom;
+  else if (curPage == P_WIFI)                     np = P_SETTINGS;
+  else if (curPage == P_MEMO && gMemoBackToTodo)   np = P_TODO;
+  else                                            np = P_APPS;
   if (np == curPage) return false;
   // 离开页面的收尾（原来挂在返回键的点击里，键撤了就得搬到这儿）
   if (curPage == P_RECORDER) {
@@ -512,8 +507,19 @@ static bool navigate(char dir) {
   if (curPage == P_MEMO) gMemoBackToTodo = false;
   if (curPage == P_TODO) { gMemoLastAdded = 0; gTodoNewFrom = -1; }   // 清掉"新"高亮
   curPage = np; detailIdx = -1;
-  Serial.printf("[UI] nav %c -> page %d\n", dir, (int)curPage);
+  Serial.printf("[UI] back %c -> page %d\n", dir, (int)curPage);
   return true;
+}
+
+// 手势入口（触摸与串口 UP/DOWN/LEFT/RIGHT 共用），保证两条路径行为完全一致。
+// 表盘上的左右滑是**前进**（进应用中心），上滑是换表盘；其余页面一律退一层。
+static bool gestureNav(char dir) {
+  if (curPage == P_ANALOG || curPage == P_DIGITAL) {
+    if (dir == 'U') { toggleClockFace(); return true; }
+    if (dir == 'L' || dir == 'R') { curPage = P_APPS; render(); return true; }
+    return false;
+  }
+  return navigate(dir);
 }
 
 // ---------------------------------------------------------------- 软时钟
@@ -3589,6 +3595,7 @@ bool cfgExtra(const String &raw) {
     if (n < 0) n = 0;
     curPage = (Page)(n % PAGE_COUNT);
     detailIdx = -1;
+    if (curPage == P_PET) dgPage = 0;   // 从别处进宠物页一律回主页，别停在上次的状态/商店
     render();
     Serial.printf("[UI] page -> %d\n", (int)curPage);
     return true;
@@ -3687,10 +3694,10 @@ bool cfgExtra(const String &raw) {
     return true;
   }
   // 方向翻页（与滑动等价，方便无触摸时串口调试）
-  if (up == "UP")    { if (navigate('U')) render(); Serial.println("[CFG] nav UP");    return true; }
-  if (up == "DOWN")  { if (navigate('D')) render(); Serial.println("[CFG] nav DOWN");  return true; }
-  if (up == "LEFT")  { if (navigate('L')) render(); Serial.println("[CFG] nav LEFT");  return true; }
-  if (up == "RIGHT") { if (navigate('R')) render(); Serial.println("[CFG] nav RIGHT"); return true; }
+  if (up == "UP")    { if (gestureNav('U')) render(); Serial.println("[CFG] nav UP");    return true; }
+  if (up == "DOWN")  { if (gestureNav('D')) render(); Serial.println("[CFG] nav DOWN");  return true; }
+  if (up == "LEFT")  { if (gestureNav('L')) render(); Serial.println("[CFG] nav LEFT");  return true; }
+  if (up == "RIGHT") { if (gestureNav('R')) render(); Serial.println("[CFG] nav RIGHT"); return true; }
   if (up == "LOCK")  { toggleLockScreen();
                        Serial.printf("[CFG] lock -> %s\n", gLocked ? "SCREEN OFF" : "SCREEN ON");
                        return true; }
@@ -3831,7 +3838,9 @@ bool cfgExtra(const String &raw) {
   }
   // v3.3 团子精灵：DANGO / DANGOFEED / DANGOCLEAN / DANGOPET / DANGOSLEEP
   //                 / DANGOSTAGE n / DANGOSICK n / DANGOCURE / DANGORESET
-  if (up.startsWith("DANGO")) { dgCmd(raw); return true; }
+  // 坨坨的全部命令：养成(DANGO*)、农场(FARM*)、工作(WORK*)、旅行(TRAVEL*)、占卜(DIV*)
+  if (up.startsWith("DANGO") || up.startsWith("FARM") || up.startsWith("WORK") ||
+      up.startsWith("TRAVEL") || up.startsWith("DIV")) { dgCmd(raw); return true; }
   // 云端推送源：WBCLOUD <url> <token> / WBCLOUDOFF / WBCLOUDSTAT / WBCLOUDNOW
   if (up.startsWith("WBCLOUD ")) {
     String rest = raw.substring(8);
@@ -4592,6 +4601,11 @@ static void pollTouch() {
     }
     // 子页/浮层优先关掉，再交给导航（一次滑动只做一件事，不会"跳过一层"）
     if (ev.type != TE_TAP) {
+      // 宠物页有 12 个子页（商店/职业/农场/选种子/工作/旅行/占卜/游戏…），
+      // 先按 dgBack() 逐层退，退到主页才交给跨页返回，避免"商店一下滑回应用中心"。
+      if (curPage == P_PET && dgBack()) {
+        Serial.println("[UI] pet subpage back"); render(); continue;
+      }
       if (curPage == P_TODO && gTodoDeadlineFor >= 0) {
         gTodoDeadlineFor = -1; Serial.println("[UI] subpage close -> todo"); render(); continue;
       }
@@ -4665,25 +4679,25 @@ static void pollTouch() {
                       ev.x, ev.y, ev.dx, ev.dy, (int)ev.dt, curPage);
         handleTap(ev.x, ev.y);
         break;
+      // v3.6：四个方向在应用里是同一个含义 —— 退一层。
+      // 例外只有两处：表盘（左右=进应用中心、上滑=换表盘）与列表滚动（Wi-Fi 列表上下滑翻页）。
       case TE_UP:
         Serial.printf("[UI] swipe UP   d=%d,%d dt=%d page=%d\n", ev.dx, ev.dy, (int)ev.dt, curPage);
-        // Wi-Fi 列表里上滑 = 列表滚动（唯一的例外，手势让位给列表）
         if (curPage == P_WIFI && gWifiState == W_LIST) { wifiScrollBy(1); render(); }
-        else if (curPage == P_ANALOG) toggleClockFace();   // 表盘上滑 = 换表盘（上滑在本页无 home 可回）
-        else if (navigate('U')) render();       // 其余页面：上滑 = 回表盘（home）
+        else if (gestureNav('U')) render();
         break;
       case TE_DOWN:
         Serial.printf("[UI] swipe DOWN d=%d,%d dt=%d page=%d\n", ev.dx, ev.dy, (int)ev.dt, curPage);
         if (curPage == P_WIFI && gWifiState == W_LIST) { wifiScrollBy(-1); render(); }
-        else if (navigate('D')) render();
+        else if (gestureNav('D')) render();
         break;
       case TE_LEFT:
         Serial.printf("[UI] swipe LEFT d=%d,%d dt=%d page=%d\n", ev.dx, ev.dy, (int)ev.dt, curPage);
-        if (navigate('L')) render();
+        if (gestureNav('L')) render();
         break;
       case TE_RIGHT:
         Serial.printf("[UI] swipe RIGHT d=%d,%d dt=%d page=%d\n", ev.dx, ev.dy, (int)ev.dt, curPage);
-        if (navigate('R')) render();
+        if (gestureNav('R')) render();
         break;
       default: break;
     }
@@ -4812,6 +4826,7 @@ void loop() {
   pomoTick();
   pollButton();               // 右上实体 BOOT 键：按一下 息屏 / 亮屏
   pollTouch();
+  dgBgTick();                 // 坨坨：上班/旅行按秒推进（与当前页面无关，内部节流 1s）
   cloudApplyJobs();           // 语音结果、待办存盘都由主循环处理
   recPollSave();              // 每轮写一块，触摸和渲染可以继续
   aiVoicePoll();              // 录音中：刷新电平条 + 20s 上限自动停
@@ -4915,7 +4930,8 @@ void loop() {
   else if (curPage == P_RADAR) interval = 70;               // 扫描线 ~14 fps
   else if (curPage == P_POMO && pomo.running) interval = 200;
   else if (curPage == P_CHAT && xzChatActive()) interval = 180;  // 状态点/电平条要跟手
-  else if (curPage == P_PET) interval = gPetScroll ? 120 : 200;   // 桌面伙伴：5fps；走马灯时 8fps
+  else if (curPage == P_PET)
+    interval = (dgPage == 11) ? 60 : (gPetScroll ? 120 : 200);   // 小游戏 16fps；其它 5fps
   else if (gAiState == AVS_RECORDING) interval = 250;        // 录音：电平条 4fps
   if (now - lastDraw >= interval) { lastDraw = now; render(); }
   else delay(1);

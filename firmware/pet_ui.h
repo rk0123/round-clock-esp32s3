@@ -91,29 +91,42 @@ static const uint16_t *dgSpriteFor(uint8_t stage, uint8_t path) {
   return tab[row][col];
 }
 
-// ------------------------------------------------------------ 背景（铺满圆屏）
-// 地平线在 room_bg 第 104 行，1.5x 后落在 36 + 156 = 192；坨坨脚踩 240 的地板上。
-// 圆顶补墙、圆底补地板都按圆填，圆外保持 clear() 的黑，越界一眼可查。
-static void dgFillRows(int y0, int y1, uint16_t c) {
-  for (int y = y0; y < y1; y++) {
-    int dyc = y - 180;
-    int h2 = DG_R2 - dyc * dyc;
-    if (h2 <= 0) continue;
-    int half = (int)sqrtf((float)h2);
-    fillRect(180 - half, y, half * 2, 1, c);
-  }
+// ------------------------------------------------------------ 宠物页：240 方屏，上游原样
+// 上游主界面是 240×240 紧凑排版：头部 28、房间 28..164、图标行 205、状态槽 34。
+// 早先把它放大 1.5 倍铺满 360 圆屏，精灵/状态条/按钮全被拉歪，圆顶圆底还得补色块糊住，
+// 比例怎么调都不顺。现在原样 1:1 落在 (60,60) 的方框里，比例就是上游的，不用适配。
+#define DGP_X 60
+#define DGP_Y 60
+#define DGP_W 240
+#define DGP_H 240
+
+// 方框外那圈 60px 边角料刷机身色，再描两层框线，看起来就是一台小电视
+static void dgScreenFrame() {
+  uint16_t bg = COL(16, 18, 26);
+  fillRect(0,   0,  60, 360, bg);
+  fillRect(300, 0,  60, 360, bg);
+  fillRect(60,  0, 240, 60,  bg);
+  fillRect(60, 300, 240, 60, bg);
+  rect(58, 58, 244, 244, COL(42, 48, 62), 2);
+  rect(56, 56, 248, 248, COL(26, 30, 40), 1);
 }
 
 static void dgBg() {
-  if (dg.disease_phase == DG_PHASE_HOSPITAL) { dgBlitScaled(DGS_ward,   240, 240, 0, 0, 0, 0, 360, 360); return; }
-  if (dg.sick)                       { dgBlitScaled(DGS_clinic, 240, 240, 0, 0, 0, 0, 360, 360); return; }
-  dgBlitScaled(DGS_room, 240, 136, 0, 0, 0, 36, 360, 204);
-  dgFillRows(0, 36, DG_WALL);       // 圆顶补墙
-  dgFillRows(240, 360, DG_FLOOR);   // 圆底补地板
+  dgScreenFrame();
+  if (dg.disease_phase == DG_PHASE_HOSPITAL) {
+    dgBlitScaled(DGS_ward, 240, 240, 0, 0, DGP_X, DGP_Y, DGP_W, DGP_H); return;
+  }
+  if (dg.sick) {
+    dgBlitScaled(DGS_clinic, 240, 240, 0, 0, DGP_X, DGP_Y, DGP_W, DGP_H); return;
+  }
+  // room_bg 上游就是 240×136，头部 28 让给状态条，1:1 贴进来
+  dgBlitScaled(DGS_room, 240, 136, 0, 0, DGP_X, DGP_Y + 28, DGP_W, 136);
+  // 上游 164..240 是图标区，本来就铺地板色；这里补上，别让房间在半腰断掉
+  fillRect(DGP_X, DGP_Y + 164, DGP_W, DGP_H - 164, DG_FLOOR);
 }
 
 // ------------------------------------------------------------ 坨坨本体
-// 精灵 64x64 按 2x 放大到 128x128，脚踩 y=240
+// 上游精灵 64x64 原样落地，脚踩地板基线 158（房间 28..164 的地板区）
 static void dgPetSprite(uint32_t t) {
   // 出门旅行时屋里是空的：画个空房间 + 一行字，别让用户以为卡住了
   if (dgTravel.active) {
@@ -121,60 +134,81 @@ static void dgPetSprite(uint32_t t) {
     char b[32];
     snprintf(b, sizeof(b), "%s 剩%d:%02d", DG_DEST_CN[dgTravel.destination],
              (int)(rem / 60), (int)(rem % 60));
-    int w = textWidth(b, 16, 1) + 24;
-    fillRoundRect(180 - w / 2, 130, w, 26, 13, COL(255, 251, 238));
-    wbDrawMix(180, 134, b, D_NAVY);
+    int w = textWidth(b, 16, 1) + 20;
+    fillRoundRect(DGP_X + DGP_W / 2 - w / 2, DGP_Y + 96, w, 24, 12, COL(255, 251, 238));
+    drawText(DGP_X + DGP_W / 2, DGP_Y + 98, b, D_NAVY, 16, 1, 1);
     return;
   }
   bool sleeping = dg.asleep;
   int bob = sleeping ? 0 : (int)(sinf((float)t / 900.0f) * 1.5f);
+  const int cx = DGP_X + DGP_W / 2;      // 180
+  const int foot = DGP_Y + 158;          // 218
 
   if (dg.stage == DG_STAGE_EGG) {
     int row = dg.path > 2 ? 0 : dg.path;
-    dgBlitScaled(DGS_eggs, 102, 44, row * 34, 0, 180 - 34, 206 - 88 + bob, 68, 88);
+    dgBlitScaled(DGS_eggs, 102, 44, row * 34, 0, cx - 17, foot - 44 + bob, 34, 44);
   } else {
     const uint16_t *sp = dgSpriteFor(dg.stage, dg.path);
-    if (sp) dgBlitScaled(sp, 64, 64, 0, 0, 180 - 64, 206 - 128 + bob, 128, 128);
+    if (sp) dgBlitScaled(sp, 64, 64, 0, 0, cx - 32, foot - 64 + bob, 64, 64);
   }
 
   if (sleeping) {
     for (int i = 0; i < 3; i++) {
       int ph = (int)((t / 700 + i) % 3);
-      drawText(238 + i * 6, 98 - ph * 10, "z", D_MINT, 16, 1, 0);
+      drawText(cx + 24 + i * 6, foot - 70 - ph * 8, "z", D_MINT, 16, 1, 0);
     }
   }
   if (dg.sick && !sleeping) {
     int dy = (int)((t / 400) % 3);
-    fillCircle(238, 96 + dy, 3, D_SKY);
+    fillCircle(cx + 26, foot - 74 + dy, 3, D_SKY);
   }
 }
 
-// ------------------------------------------------------------ 宠物下方 4 条状态
-// 4 条 44 宽、间隔 6，压在 y=212 的米色底带上（底带同时盖住地板上的杂物）。
-// 标签用 16 号单字：12 号字库没有中文，写中文会静默不显示。
+// ------------------------------------------------------------ 4 条微状态（上游 y=34 那一行）
+// 上游是「小图标 + 34×9 深色槽」四条排开。照抄这个结构，但整条移到 header 正下方
+// 的米色搁板上 —— 直接压在墙上会和房间装饰块糊在一起，四种颜色全看不清。
 static void dgStats() {
   const uint16_t bar[4] = { D_ORANGE, D_PINK, D_YELLOW, D_SKY };
-  const char    *tag[4] = { "饱", "乐", "力", "洁" };
   const int v[4] = { dg.hunger, dg.happiness, dg.energy, dg.hygiene };
-  fillRoundRect(52, 212, 256, 32, 16, DG_PLATE);
+  fillRect(DGP_X, DGP_Y + 28, DGP_W, 20, DG_PLATE);
   for (int i = 0; i < 4; i++) {
-    int x = 83 + i * 50;
-    fillRoundRect(x, 218, 44, 7, 3, DG_SLOT);
-    int w = v[i] * 42 / DG_STAT_MAX;
+    int x  = DGP_X + 14 + i * 58;
+    int cy = DGP_Y + 38;
+    switch (i) {                       // 饱=橙圈 乐=粉心 力=黄闪 洁=蓝滴
+      case 0:
+        fillCircle(x + 3, cy, 4, bar[i]);
+        break;
+      case 1:
+        fillCircle(x, cy - 1, 3, bar[i]);
+        fillCircle(x + 5, cy - 1, 3, bar[i]);
+        fillTri(x - 3, cy, x + 8, cy, x + 2, cy + 6, bar[i]);
+        break;
+      case 2:
+        fillTri(x + 5, cy - 5, x + 5, cy + 1, x, cy, bar[i]);
+        fillTri(x + 1, cy - 1, x + 1, cy + 5, x + 6, cy + 4, bar[i]);
+        break;
+      default:
+        fillCircle(x + 2, cy + 1, 4, bar[i]);
+        fillTri(x - 2, cy, x + 7, cy, x + 2, cy - 6, bar[i]);
+        break;
+    }
+    fillRoundRect(x + 11, cy - 4, 30, 9, 4, COL(70, 96, 106));
+    int w = v[i] * 28 / DG_STAT_MAX;
     if (w > 0) {
       uint16_t c = (v[i] < 250) ? D_CORAL : bar[i];
-      fillRoundRect(x + 1, 219, w, 5, 2, c);
+      fillRoundRect(x + 12, cy - 3, w, 7, 3, c);
     }
-    drawText(x + 22, 226, tag[i], COL(70, 52, 34), 16, 1, 1);
   }
 }
 
-// ------------------------------------------------------------ 状态短句（参考图宠物头顶那行）
+// ------------------------------------------------------------ 顶部信息条（上游 header 0..28）
+// 上游这条蓝带上放年龄/金币/电量。本机把它当"状态播报"：饿/困/病/住院/开心，
+// 一句话说清坨坨现在什么情况；没状况就报金币，免得留一条空蓝带。
 static void dgMood() {
   const char *s;
   char buf[32];
   if (dg.disease_phase == DG_PHASE_HOSPITAL) {
-    snprintf(buf, sizeof(buf), "住院中 剩%d分", (int)((DG_HOSPITAL_SECONDS - dg.treatment_seconds) / 60));
+    snprintf(buf, sizeof(buf), "住院 %d分", (int)((DG_HOSPITAL_SECONDS - dg.treatment_seconds) / 60));
     s = buf;
   } else if (dg.sick)      s = DG_DIS_CN[dg.disease_type];
   else if (dg.asleep)      s = "睡着了";
@@ -183,20 +217,17 @@ static void dgMood() {
   else if (dg.energy < 250)  s = "想睡觉";
   else if (dg.happiness > 800) s = "很开心";
   else                      s = "";
-  if (!s[0]) return;
-  // 一行字压在墙上，给个浅色底避免和墙花纹打架
-  int w = textWidth(s, 16, 1) + 20;
-  fillRoundRect(180 - w / 2, 50, w, 22, 11, COL(255, 251, 238));
-  drawText(180, 52, s, D_NAVY, 16, 1, 1);
+  if (!s[0]) { snprintf(buf, sizeof(buf), "金币 %d", dg.coins); s = buf; }
+  fillRect(DGP_X, DGP_Y, DGP_W, 28, D_NAVY);
+  drawText(DGP_X + DGP_W / 2, DGP_Y + 6, s, D_WHITE, 16, 1, 1);
 }
 
 // ------------------------------------------------------------ 底部 5 个圆形动作键
-// 底板 + 圆键全部落在圆底弧内（逐个验过「中心距 + 半径 <= 158」）
-#define DG_BTN_Y    272
-#define DG_BTN_D    34
-#define DG_BTN_R    17
-#define DG_BTN_X0   84
-#define DG_BTN_DX   48
+// 对齐上游图标行 ICON_Y=205：5 颗等距，局部 x = 30/75/120/165/210，r16
+#define DG_BTN_Y    (DGP_Y + 205)
+#define DG_BTN_R    16
+#define DG_BTN_X0   (DGP_X + 30)
+#define DG_BTN_DX   45
 
 static const uint16_t dgBtnColor[5] = { D_ORANGE, D_PINK, D_GREEN, D_YELLOW, D_PURPLE };
 
@@ -232,7 +263,7 @@ static void dgBtnGlyph(int i, int cx, int cy) {
 }
 
 static void dgButtons() {
-  fillRoundRect(66, 250, 228, 44, 22, DG_PLATE);
+  fillRoundRect(DGP_X + 2, DGP_Y + 181, DGP_W - 4, 42, 21, DG_PLATE);
   for (int i = 0; i < 5; i++) {
     int cx = DG_BTN_X0 + i * DG_BTN_DX;
     fillCircle(cx, DG_BTN_Y, DG_BTN_R, dgBtnColor[i]);
@@ -1141,105 +1172,333 @@ static void dgDivTap(int x, int y) {
 }
 
 // ------------------------------------------------------------ 小游戏（第 10 页 = 目录，第 11 页 = 游戏中）
-// 上游 games/*.c 是照 240x240 画布写的，本机用 src/dango/gfx_shim.cpp 把
-// display_* 原语贴到圆屏中间（不缩放，240 方框半对角 170 < 180 正好装得下）。
-// 触摸替掉方向键：记忆翻牌点卡片 = 光标 + A，记序点四个色块 = 四个方向键。
+// 上游 19 款小游戏全部编进来。它们都是照 240x240 画布写的，本机用
+// src/dango/gfx_shim.cpp 把 display_* 原语贴到圆屏正中（不缩放）。
+//
+// 视觉：240 方屏当作一台**电视机**——顶部两根天线，屏幕外面一圈机身描边，
+// 底部一条控制条上放 5 个虚拟键。这样"方屏被圆玻璃裁角"看着像电视被挡住，
+// 而不是布局没适配。
+//
+// 上游那套 A / B / MENU / START / 方向键在触摸上的对应：
+//   屏幕里点一下        -> A（跳/抓/确认）
+//   点格子（翻牌/挖宝/五子棋） -> 光标移到该格 + A
+//   底部按键条         -> 暂（START）/ <（LEFT）/ A / >（RIGHT）/ 退（B·MENU）
+//   屏幕里滑动          -> 方向键（探索/幸存者/跑酷要走位）
+// 接零食是唯一用 input_is_down()「按住」的，触摸拿不到按住态，改成点哪去哪。
 extern "C" {
 #include "src/dango/game.h"
 #include "src/dango/game_memory.h"
 #include "src/dango/game_simon.h"
 #include "src/dango/game_dig.h"
+#include "src/dango/game_snack.h"
+#include "src/dango/game_dino.h"
+#include "src/dango/game_fish.h"
+#include "src/dango/game_train.h"
+#include "src/dango/game_gomoku.h"
+#include "src/dango/game_flappy.h"
+#include "src/dango/game_jump.h"
+#include "src/dango/game_parkour.h"
+#include "src/dango/game_pinball.h"
+#include "src/dango/game_rhythm.h"
+#include "src/dango/game_explore.h"
+#include "src/dango/game_survivor.h"
+#include "src/dango/game_battle.h"
+#include "src/dango/game_boss.h"
+#include "src/dango/game_coop_breakout.h"
+#include "src/dango/game_rpg.h"
 }
 
-static memory_game_t dgMem;
-static simon_game_t  dgSim;
-static dig_game_t    dgDig;
-static uint8_t  dgGameId      = 0;
-static bool     dgGameOver    = false;
-static bool     dgBestLoaded  = false;
-static uint32_t dgGameBest[3] = { 0, 0, 0 };
-static uint32_t dgGameLastMs  = 0;
+// gfx_shim.cpp：触摸只有 press 没有 release，「按住」类游戏靠它把键保持一小会儿
+extern "C" void dgInputPulse(input_key_t key, uint16_t ms);
+
+static memory_game_t      dgMem;
+static simon_game_t       dgSim;
+static dig_game_t         dgDig;
+static snack_catch_game_t dgSnk;
+static dino_game_t        dgDno;
+static fish_game_t        dgFsh;
+static train_game_t       dgTrn;
+static gomoku_game_t      dgGmk;
+static flappy_game_t      dgFlp;
+static jump_game_t        dgJmp;
+static parkour_game_t     dgPrk;
+static pinball_game_t     dgPin;
+static rhythm_game_t      dgRhy;
+static explore_game_t     dgExp;
+static survivor_game_t    dgSrv;
+static battle_game_t      dgBtl;
+static world_boss_game_t  dgBos;
+static coop_breakout_game_t dgCop;
+static rpg_game_t         dgRpg;
+static uint32_t           dgExpMask[EXPLORE_MASK_WORDS];   // 探索地图的"已发现"位图，先不落盘
+
+#define DG_GAME_N   19
+#define DG_GC_ROWS  4
+
+static uint8_t  dgGameId   = 0;
+static uint8_t  dgGamePage = 0;      // 目录分页（4 个/页，共 5 页）
+static bool     dgGameOver = false;
+static bool     dgBestLoaded = false;
+static uint32_t dgGameBest[DG_GAME_N] = { 0 };
+static uint32_t dgGameLastMs = 0;
+
+static const char *DG_GAME_KEY[DG_GAME_N] = {
+  "gm.best", "gs.best", "gd.best", "gk.best", "gn.best",
+  "gf.best", "gt.best", "gg.best", "gp.best", "gj.best",
+  "gr.best", "gb.best", "gh.best", "ge.best", "gv.best",
+  "gw.best", "gz.best", "gc.best", "gy.best",
+};
 
 static void dgBestLoad() {
   if (dgBestLoaded) return;
   dgPrefs.begin("rcfg", true);
-  dgGameBest[0] = dgPrefs.getUInt("gm.best", 0);
-  dgGameBest[1] = dgPrefs.getUInt("gs.best", 0);
-  dgGameBest[2] = dgPrefs.getUInt("gd.best", 0);
+  for (int i = 0; i < DG_GAME_N; i++) dgGameBest[i] = dgPrefs.getUInt(DG_GAME_KEY[i], 0);
   dgPrefs.end();
   dgBestLoaded = true;
 }
 
 static void dgBestSave(uint8_t id, uint32_t v) {
+  if (id >= DG_GAME_N) return;
   dgPrefs.begin("rcfg", false);
-  const char *k[3] = { "gm.best", "gs.best", "gd.best" };
-  dgPrefs.putUInt(k[id % 3], v);
+  dgPrefs.putUInt(DG_GAME_KEY[id], v);
   dgPrefs.end();
 }
+
+// ---- 19 个结构体字段名并不统一（dino/jump/parkour/pinball 用 game_over、
+//      coop/survivor/parkour/pinball 没有 best、rpg 用 phase），统一在这层抹平。
+static bool dgGComplete() {
+  switch (dgGameId) {
+    case 0:  return dgMem.complete;
+    case 1:  return dgSim.complete;
+    case 2:  return dgDig.complete;
+    case 3:  return dgSnk.complete;
+    case 4:  return dgDno.game_over;
+    case 5:  return dgFsh.complete;
+    case 6:  return dgTrn.complete;
+    case 7:  return dgGmk.phase == GOMOKU_PHASE_COMPLETE;
+    case 8:  return dgFlp.complete;
+    case 9:  return dgJmp.game_over;
+    case 10: return dgPrk.game_over;
+    case 11: return dgPin.game_over;
+    case 12: return dgRhy.complete;
+    case 13: return dgExp.complete;
+    case 14: return dgSrv.complete;
+    case 15: return dgBtl.complete;
+    case 16: return dgBos.complete;
+    case 17: return dgCop.complete;
+    default: return dgRpg.phase == RPG_PHASE_RESULT;
+  }
+}
+
+static bool dgGPaused() {
+  switch (dgGameId) {
+    case 0: case 2: case 6: case 15: case 17: return false;  // 上游本来就没有暂停
+    case 1:  return dgSim.paused;
+    case 3:  return dgSnk.paused;
+    case 4:  return dgDno.paused;
+    case 5:  return dgFsh.paused;
+    case 7:  return dgGmk.paused;
+    case 8:  return dgFlp.paused;
+    case 9:  return dgJmp.paused;
+    case 10: return dgPrk.paused;
+    case 11: return dgPin.paused;
+    case 12: return dgRhy.paused;
+    case 16: return dgBos.paused;
+    default: return false;
+  }
+}
+
+static bool dgGExitReq() {
+  switch (dgGameId) {
+    case 0:  return dgMem.exit_requested;
+    case 1:  return dgSim.exit_requested;
+    case 2:  return dgDig.exit_requested;
+    case 3:  return dgSnk.exit_requested;
+    case 4:  return dgDno.exit_requested;
+    case 5:  return dgFsh.exit_requested;
+    case 6:  return dgTrn.exit_requested;
+    case 7:  return dgGmk.exit_requested;
+    case 8:  return dgFlp.exit_requested;
+    case 9:  return dgJmp.exit_requested;
+    case 10: return dgPrk.exit_requested;
+    case 11: return dgPin.exit_requested;
+    case 12: return dgRhy.exit_requested;
+    case 13: return dgExp.exit_requested;
+    case 14: return dgSrv.exit_requested;
+    case 15: return dgBtl.exit_requested;
+    case 16: return dgBos.exit_requested;
+    case 17: return dgCop.exit_requested;
+    default: return rpg_game_exit_requested(&dgRpg);
+  }
+}
+
+static uint32_t dgGBest() {
+  switch (dgGameId) {
+    case 0:  return dgMem.best;
+    case 1:  return dgSim.best;
+    case 2:  return dgDig.best;
+    case 3:  return dgSnk.best;
+    case 4:  return dgDno.best;
+    case 5:  return dgFsh.best;
+    case 6:  return dgTrn.best;
+    case 8:  return dgFlp.best;
+    case 9:  return dgJmp.best;
+    case 12: return dgRhy.best;
+    case 13: return dgExp.best;
+    case 15: return dgBtl.best;
+    case 16: return dgBos.best;
+    default: return dgGameBest[dgGameId];     // 其余结构里不存 best，直接用缓存
+  }
+}
+
+// 宠物形象：3 条进化路径 x 4 个阶段。本机只养一只，路径固定 0，阶段跟 dg.stage 走。
+static uint8_t dgAvPath()  { return 0; }
+static uint8_t dgAvStage() { return dg.stage > 3 ? 3 : (uint8_t)dg.stage; }
 
 static void dgGameStart(uint8_t id) {
   dgBestLoad();
   dgGameId = id;
   dgGameOver = false;
   dgGameLastMs = millis();
-  if (id == 0)      memory_game_start(&dgMem, dgGameBest[0]);
-  else if (id == 1) simon_game_start(&dgSim, dgGameBest[1]);
-  else              dig_game_start(&dgDig, dgGameBest[2]);
+  dgToast[0] = 0;              // 别把上一页的提示带进游戏画面
+  const uint8_t stage = dgAvStage();
+  const uint32_t seed = (uint32_t)millis();
+  switch (id) {
+    case 0:  memory_game_start(&dgMem, dgGameBest[0]); break;
+    case 1:  simon_game_start(&dgSim, dgGameBest[1]); break;
+    case 2:  dig_game_start(&dgDig, dgGameBest[2]); break;
+    case 3:  snack_catch_start(&dgSnk, dgGameBest[3]); break;
+    case 4:  dino_game_start(&dgDno, dgGameBest[4]); break;
+    case 5:  fish_game_start(&dgFsh, dgGameBest[5]); break;
+    case 6:  train_game_start(&dgTrn, dgGameBest[6]); break;
+    case 7:  gomoku_game_start(&dgGmk, &dg, seed); break;
+    case 8:  flappy_game_start(&dgFlp, dgAvPath(), stage, dgGameBest[8]); break;
+    case 9:  jump_game_start(&dgJmp, dgGameBest[9], dgAvPath(), stage); break;
+    case 10: parkour_game_start(&dgPrk, dgAvPath(), stage); break;
+    case 11: pinball_game_start(&dgPin); break;
+    case 12: rhythm_game_start(&dgRhy, dgGameBest[12]); break;
+    case 13: explore_game_start(&dgExp, dgGameBest[13], dgExpMask); break;
+    case 14: survivor_game_start(&dgSrv, seed, 1, 0, dgAvPath(), stage); break;
+    case 15: battle_game_start(&dgBtl, dg.strength, dgWeapon.equipped,
+                               weapon_attack_bonus((pet_weapon_t)dgWeapon.equipped),
+                               dgGameBest[15]); break;
+    case 16: world_boss_game_start(&dgBos, (uint16_t)dg.stage, dg.strength,
+                                   dgWeapon.equipped,
+                                   weapon_attack_bonus((pet_weapon_t)dgWeapon.equipped),
+                                   dgGameBest[16]); break;
+    case 17: coop_breakout_game_start(&dgCop, seed, 0, true); break;
+    default: rpg_game_start(&dgRpg, &dg.rpg, &dg, &dgWeapon, seed); break;
+  }
   dgPage = 11;
 }
 
 // 结算：分数换金币/心情，最高分落 NVS。只结一次（dgGameOver 挡重复）。
 static void dgGameFinish() {
   game_result_t r;
-  if (dgGameId == 0)      r = memory_game_result(&dgMem);
-  else if (dgGameId == 1) r = simon_game_result(&dgSim);
-  else                    r = dig_game_result(&dgDig);
+  switch (dgGameId) {
+    case 0:  r = memory_game_result(&dgMem); break;
+    case 1:  r = simon_game_result(&dgSim); break;
+    case 2:  r = dig_game_result(&dgDig); break;
+    case 3:  r = snack_catch_result(&dgSnk); break;
+    case 4:  r = dino_game_result(&dgDno); break;
+    case 5:  r = fish_game_result(&dgFsh); break;
+    case 6:  r = train_game_result(&dgTrn); break;
+    case 7:  r = gomoku_game_result(&dgGmk); break;
+    case 8:  r = flappy_game_result(&dgFlp); break;
+    case 9:  r = jump_game_result(&dgJmp); break;
+    case 10: r = parkour_game_result(&dgPrk); break;
+    case 11: r = pinball_game_result(&dgPin); break;
+    case 12: r = rhythm_game_result(&dgRhy); break;
+    case 13: r = explore_game_result(&dgExp); break;
+    case 14: r = survivor_game_result(&dgSrv); break;
+    case 15: r = battle_game_result(&dgBtl); break;
+    case 16: r = world_boss_game_result(&dgBos); break;
+    case 17: r = coop_breakout_game_result(&dgCop); break;
+    default:                                   // 迷宫冒险：经验/金币 rpg 内部已加到 pet 上
+      memset(&r, 0, sizeof(r));
+      break;
+  }
   pet_game_reward_t rw;
   memset(&rw, 0, sizeof(rw));
   rw.score = r.score; rw.coins = r.coins; rw.happiness = r.happiness;
   rw.energy = r.energy; rw.strength = r.strength; rw.health = r.health;
   rw.victory = r.victory;
   pet_apply_game_reward(&dg, &rw);
-  uint32_t best = (dgGameId == 0) ? dgMem.best
-                : (dgGameId == 1) ? dgSim.best : dgDig.best;
+  uint32_t best = dgGBest();
   if (best > dgGameBest[dgGameId]) {
     dgGameBest[dgGameId] = best;
     dgBestSave(dgGameId, best);
   }
   char b[44];
-  snprintf(b, sizeof(b), "%d分 得%d金币", r.score, r.coins);
+  if (r.score || r.coins) snprintf(b, sizeof(b), "%d分 得%d金币", r.score, r.coins);
+  else                    snprintf(b, sizeof(b), "玩完了");
   dgSay(b);
   dgSave();
 }
 
-// 目录：三张卡，行高 66（96/162/228），最后一张到 282，仍在圆内。
-#define DG_GC_Y0  96
-#define DG_GC_H   54
-#define DG_GC_DY  66
+// ------------------------------------------------------------ 目录（5 页 x 4 行）
+// 行高 42、间距 46（84/130/176/222，最低点 y=264）；卡片宽 240（60..300），
+// 角点 (300,264) 到圆心 146 < 158，不会被圆切掉。
+#define DG_GC_Y0   84
+#define DG_GC_H    42
+#define DG_GC_DY   46
+#define DG_GC_X    60
+#define DG_GC_W    240
+#define DG_GC_PAGES ((DG_GAME_N + DG_GC_ROWS - 1) / DG_GC_ROWS)
+
+static const char *DG_GAME_NM[DG_GAME_N] = {
+  "翻牌记忆", "亮灯记序", "挖宝",     "接零食", "跳恐龙",
+  "钓鱼",     "举重",     "五子棋",   "像素鸟", "跳跳乐",
+  "跑酷",     "弹珠台",   "节拍",     "探索",   "幸存者",
+  "对战",     "打首领",   "打砖块",   "迷宫冒险",
+};
+static const char *DG_GAME_DS[DG_GAME_N] = {
+  "6对 点开配对", "亮灯 记顺序", "4x4 挖3宝",  "点屏 挪篮子", "点屏 跳过刺",
+  "点屏 抓时机",  "点屏 对时机", "11路 对坨坨", "点屏 拍翅膀", "点屏 往上跳",
+  "点屏 蹦障碍",  "左右 挡弹珠", "左右 踩节拍", "滑 走 点 挖", "滑 走 点 打",
+  "点屏 攻击",    "点屏 攻击",   "左右 挡球",   "滑 走 点 打",
+};
+static const char *DG_GAME_IC[DG_GAME_N] = {
+  "记", "序", "挖", "接", "跳", "鱼", "举", "棋", "鸟", "蹦",
+  "跑", "弹", "拍", "探", "存", "战", "王", "砖", "险",
+};
+static const uint16_t DG_GAME_CC[DG_GAME_N] = {
+  D_PURPLE, D_BLUE,   D_BROWN,  D_ORANGE, D_GREEN,
+  D_SKY,    D_CORAL,  D_NAVY,   D_ORANGE, D_GREEN,
+  D_PURPLE, D_BLUE,   D_CORAL,  D_GREEN,  D_NAVY,
+  D_CORAL,  D_PURPLE, D_ORANGE, D_SKY,
+};
 
 static void dgGameList() {
   fillCircle(180, 180, 180, COL(250, 246, 238));
   drawText(180, 22, "小游戏", D_NAVY, 16, 1, 1);
   dgBestLoad();
 
-  const char *nm[3] = { "翻牌记忆", "亮灯记序", "挖宝" };
-  const char *ds[3] = { "6对 点开配对", "亮灯 记顺序", "4x4 挖3宝" };
-  const char *ic[3] = { "记", "序", "挖" };
-  static const uint16_t cc[3] = { D_PURPLE, D_BLUE, D_BROWN };
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < DG_GC_ROWS; i++) {
+    int id = dgGamePage * DG_GC_ROWS + i;
+    if (id >= DG_GAME_N) break;
     int y = DG_GC_Y0 + i * DG_GC_DY;
-    fillRoundRect(46, y, 268, DG_GC_H, 18, COL(255, 251, 240));
-    fillCircle(78, y + DG_GC_H / 2, 19, cc[i]);
-    drawText(78, y + DG_GC_H / 2 - 8, ic[i], D_WHITE, 16, 1, 1);
-    drawText(108, y + 6, nm[i], D_NAVY, 16, 1, 0);
-    drawText(108, y + 29, ds[i], COL(140, 126, 106), 16, 1, 0);
+    fillRoundRect(DG_GC_X, y, DG_GC_W, DG_GC_H, 14, COL(255, 251, 240));
+    fillCircle(DG_GC_X + 22, y + DG_GC_H / 2, 14, DG_GAME_CC[id]);
+    drawText(DG_GC_X + 22, y + DG_GC_H / 2 - 8, DG_GAME_IC[id], D_WHITE, 16, 1, 1);
+    drawText(DG_GC_X + 44, y + 2, DG_GAME_NM[id], D_NAVY, 16, 1, 0);
+    drawText(DG_GC_X + 44, y + 22, DG_GAME_DS[id], COL(140, 126, 106), 16, 1, 0);
     char b[16];
-    if (dgGameBest[i]) snprintf(b, sizeof(b), "%u", (unsigned)dgGameBest[i]);
-    else               snprintf(b, sizeof(b), "-");
-    drawText(300, y + 6, b, D_ORANGE, 16, 1, 2);
-    drawText(300, y + 29, "最高", COL(160, 146, 126), 16, 1, 2);
+    if (dgGameBest[id]) snprintf(b, sizeof(b), "%u", (unsigned)dgGameBest[id]);
+    else                snprintf(b, sizeof(b), "-");
+    drawText(DG_GC_X + DG_GC_W - 8, y + 2, b, D_ORANGE, 16, 1, 2);
   }
-  drawText(180, 300, "按分数给金币和心情", COL(150, 138, 120), 16, 1, 1);
+
+  // 翻页：底部两个小圆 + 页码（y=306 处 r=132 < 143，在圆内）
+  bool canPrev = dgGamePage > 0;
+  bool canNext = dgGamePage + 1 < DG_GC_PAGES;
+  fillCircle(132, 306, 15, canPrev ? COL(232, 226, 214) : COL(240, 236, 228));
+  drawText(132, 298, "<", canPrev ? D_NAVY : COL(196, 190, 180), 16, 1, 1);
+  fillCircle(228, 306, 15, canNext ? COL(232, 226, 214) : COL(240, 236, 228));
+  drawText(228, 298, ">", canNext ? D_NAVY : COL(196, 190, 180), 16, 1, 1);
+  char pg[12];
+  snprintf(pg, sizeof(pg), "%d/%d", dgGamePage + 1, DG_GC_PAGES);
+  drawText(180, 298, pg, COL(150, 138, 120), 16, 1, 1);
 
   fillCircle(64, 64, 16, COL(232, 226, 214));
   drawText(64, 56, "<", D_NAVY, 16, 1, 1);
@@ -1247,73 +1506,330 @@ static void dgGameList() {
 
 static void dgGameListTap(int x, int y) {
   if (hit(x, y, 64, 64, 24)) { dgPage = 1; render(); return; }
-  for (int i = 0; i < 3; i++) {
-    int cy = DG_GC_Y0 + i * DG_GC_DY + DG_GC_H / 2;
-    if (hit(x, y, 180, cy, 46)) { dgGameStart((uint8_t)i); render(); return; }
+  if (hit(x, y, 132, 306, 22)) {
+    if (dgGamePage > 0) { dgGamePage--; render(); }
+    return;
+  }
+  if (hit(x, y, 228, 306, 22)) {
+    if (dgGamePage + 1 < DG_GC_PAGES) { dgGamePage++; render(); }
+    return;
+  }
+  for (int i = 0; i < DG_GC_ROWS; i++) {
+    int id = dgGamePage * DG_GC_ROWS + i;
+    if (id >= DG_GAME_N) break;
+    // 矩形判定：行距 46、用 hit(r=46) 的圆会盖到上下两行
+    if (x >= DG_GC_X && x <= DG_GC_X + DG_GC_W &&
+        y >= DG_GC_Y0 + i * DG_GC_DY &&
+        y <= DG_GC_Y0 + i * DG_GC_DY + DG_GC_H) {
+      dgGameStart((uint8_t)id); render(); return;
+    }
   }
   dgPage = 1; render();
 }
 
-// 游戏画面：先铺一层深色底当"黑边"，再让上游把 240 方框画在中间。
+// ------------------------------------------------------------ 电视机
+// 240 屏占住 60..300，外面只剩一圈 60px 宽的"边角料"。这圈不是矩形，上窄下宽、
+// 四角还被圆玻璃切掉 —— 所以按键不再画成圆球（球放边上既浪费面积又脱离弧线），
+// 而是让每颗键**外缘贴圆玻璃、内缘贴方框直线**，形状由逐行/逐列求交得到：
+//   顶部 y 4..56    「暂」60..170   「退」190..300  （中间 20px 留给天线）
+//   左右 x 6..58 / 302..354，y 66..294  两条贴弧的竖月牙
+//   底部 y 304..358  整条横月牙 = 「确」
+// 五块加起来正好铺满圆与方框之间的全部空间，一像素不出圆。
+// 屏幕外框线在按键**之后**画，压在键的内边缘上，层次才分明。
+#define DG_EV_T_Y0    4
+#define DG_EV_T_Y1   53
+#define DG_EV_T_LX1 170
+#define DG_EV_T_RX0 190
+#define DG_EV_S_X0    6
+#define DG_EV_S_X1   54
+#define DG_EV_S_Y0   66
+#define DG_EV_S_Y1  294
+#define DG_EV_B_Y0  305
+#define DG_EV_B_Y1  358
+
+// 按键语义（dgTvPadHit 的返回值）
+#define DG_TV_PAD_START 0
+#define DG_TV_PAD_MENU  1
+#define DG_TV_PAD_OK    2
+#define DG_TV_PAD_LEFT  3
+#define DG_TV_PAD_RIGHT 4
+
+static void dgTvMask() {
+  uint16_t bg = COL(16, 18, 26);
+  fillRect(0,   0,  60, 360, bg);      // 左
+  fillRect(300, 0,  60, 360, bg);      // 右
+  fillRect(60,  0, 240, 60,  bg);      // 上
+  fillRect(60, 300, 240, 60, bg);      // 下
+}
+
+// 横跨块：逐行填 [x0,x1] ∩ 圆内（顶/底两块梯形）
+static void dgEdgeRows(int x0, int x1, int y0, int y1, uint16_t col) {
+  for (int y = y0; y <= y1; y++) {
+    int dy = y - 180;
+    int sq = 32400 - dy * dy;
+    if (sq <= 4) continue;
+    int hw = (int)sqrtf((float)sq) - 2;          // 外缘内缩 2px，别贴死玻璃边
+    int a = x0 > 180 - hw ? x0 : 180 - hw;
+    int b = x1 < 180 + hw ? x1 : 180 + hw;
+    if (b >= a) fillRect(a, y, b - a + 1, 1, col);
+  }
+}
+
+// 竖跨块：逐列填 [y0,y1] ∩ 圆内（左右两条月牙）
+static void dgEdgeCols(int x0, int x1, int y0, int y1, uint16_t col) {
+  for (int x = x0; x <= x1; x++) {
+    int dx = x - 180;
+    int sq = 32400 - dx * dx;
+    if (sq <= 4) continue;
+    int hh = (int)sqrtf((float)sq) - 2;
+    int a = y0 > 180 - hh ? y0 : 180 - hh;
+    int b = y1 < 180 + hh ? y1 : 180 + hh;
+    if (b >= a) fillRect(x, a, 1, b - a + 1, col);
+  }
+}
+
+static void dgTvPad() {
+  // 配色：机身(16,18,26) → 外框(26,30,40) → 内框(42,48,62) → 键面，四级台阶拉开层次。
+  // 四颗键四个色相，摸黑也知道按的是哪颗：
+  //   暂停=青绿（功能性开关）  左右=蓝灰（方向，用得最多，故意压得最暗最不抢眼）
+  //   退出=砖红（破坏性）      确定=暖橙（主操作，全屏最亮）
+  const uint16_t kPause = COL(52, 146, 132);   // 暂停：青绿，和左右蓝灰分开
+  const uint16_t kLR    = COL(104, 116, 142);  // 左右：中性蓝灰
+  const uint16_t kQuit  = COL(178, 76, 70);    // 退出：砖红
+  const uint16_t kOk    = COL(238, 148, 60);   // 确定：暖橙（最亮，唯一的"积极"色）
+
+  dgEdgeRows(60, DG_EV_T_LX1, DG_EV_T_Y0, DG_EV_T_Y1, kPause);           // 暂停
+  dgEdgeRows(DG_EV_T_RX0, 300, DG_EV_T_Y0, DG_EV_T_Y1, kQuit);           // 退出
+  dgEdgeCols(DG_EV_S_X0, DG_EV_S_X1, DG_EV_S_Y0, DG_EV_S_Y1, kLR);       // ◀
+  dgEdgeCols(360 - DG_EV_S_X1, 360 - DG_EV_S_X0,
+             DG_EV_S_Y0, DG_EV_S_Y1, kLR);                               // ▶
+  dgEdgeRows(60, 300, DG_EV_B_Y0, DG_EV_B_Y1, kOk);                      // 确定
+
+  // 字按"该行圆内可见宽度"居中，不是按块的名义边界：
+  // y=32 那一行左块实际可见 78..170（中心 124），右块 190..282（中心 236）。
+  drawText(124, 32, "暂停", D_WHITE, 16, 1, 1);
+  drawText(236, 32, "退出", D_WHITE, 16, 1, 1);
+  // 左右用实心三角：16 号字的 "<" ">" 只有 8px 宽，在月牙上细得看不见
+  const uint16_t kArrow = COL(232, 238, 250);
+  fillTri(34, 171, 34, 189, 22, 180, kArrow);      // ◀ 尖端朝左
+  fillTri(326, 171, 326, 189, 338, 180, kArrow);   // ▶ 尖端朝右
+  drawText(180, 322, "确定", D_WHITE, 16, 1, 1);
+}
+
+static void dgTvBezel() {
+  // 天线走在顶部两键之间的 20px 缝里
+  line(180, 56, 180, 16, COL(86, 92, 108), 2);
+  fillCircle(180, 14, 5, COL(146, 152, 168));
+  // 屏幕外框两层：内层(42,48,62) 把四颗键和画面隔开，外层(26,30,40)融进机身。
+  // 画在按键之后压住内边缘 —— 键和画面之间才有条明确的分界。
+  rect(58, 58, 244, 244, COL(42, 48, 62), 2);
+  rect(56, 56, 248, 248, COL(26, 30, 40), 1);
+}
+
+// 按键命中：整圈边角料按象限分给五颗键，返回 DG_TV_PAD_*，否则 -1
+static int dgTvPadHit(int x, int y) {
+  int dx = x - 180, dy = y - 180;
+  if (dx * dx + dy * dy > 174 * 174) return -1;      // 圆玻璃之外，本来也摸不到
+  if (y <= DG_EV_T_Y1) return (x < 180) ? DG_TV_PAD_START : DG_TV_PAD_MENU;
+  if (y >= DG_EV_B_Y0) return DG_TV_PAD_OK;
+  if (x <= DG_EV_S_X1) return DG_TV_PAD_LEFT;
+  if (x >= 360 - DG_EV_S_X1) return DG_TV_PAD_RIGHT;
+  return -1;
+}
+
+// 游戏画面：先铺一层深色底当"机身"，再让上游把 240 方框画在中间。
 static void dgGamePlay() {
-  fillCircle(180, 180, 180, COL(18, 22, 30));
+  fillCircle(180, 180, 180, COL(16, 18, 26));
   uint32_t now = millis();
   uint32_t dt = now - dgGameLastMs;
   dgGameLastMs = now;
   if (dt > 250) dt = 250;
 
-  bool done = false;
-  if (dgGameId == 0) {
-    memory_game_update(&dgMem, dt);
-    memory_game_draw(&dgMem, now);
-    done = dgMem.complete;
-  } else if (dgGameId == 1) {
-    simon_game_update(&dgSim, dt);
-    simon_game_draw(&dgSim, now);
-    done = dgSim.complete;
-  } else {
-    dig_game_update(&dgDig, dt);
-    dig_game_draw(&dgDig, now);
-    done = dgDig.complete;
+  switch (dgGameId) {
+    case 0:  memory_game_update(&dgMem, dt);      memory_game_draw(&dgMem, now); break;
+    case 1:  simon_game_update(&dgSim, dt);       simon_game_draw(&dgSim, now); break;
+    case 2:  dig_game_update(&dgDig, dt);         dig_game_draw(&dgDig, now); break;
+    case 3:  snack_catch_update(&dgSnk, dt);      snack_catch_draw(&dgSnk, now); break;
+    case 4:  dino_game_update(&dgDno, dt);        dino_game_draw(&dgDno, now); break;
+    case 5:  fish_game_update(&dgFsh, dt);        fish_game_draw(&dgFsh, now); break;
+    case 6:  train_game_update(&dgTrn, dt);       train_game_draw(&dgTrn, now); break;
+    case 7:  gomoku_game_update(&dgGmk, dt);      gomoku_game_draw(&dgGmk, now); break;
+    case 8:  flappy_game_update(&dgFlp, dt);      flappy_game_draw(&dgFlp, now); break;
+    case 9:  jump_game_update(&dgJmp, dt);        jump_game_draw(&dgJmp, now); break;
+    case 10: parkour_game_update(&dgPrk, dt);     parkour_game_draw(&dgPrk, now); break;
+    case 11: pinball_game_update(&dgPin, dt);     pinball_game_draw(&dgPin, now); break;
+    case 12: rhythm_game_update(&dgRhy, dt);      rhythm_game_draw(&dgRhy, now); break;
+    case 13: explore_game_update(&dgExp, dt);     explore_game_draw(&dgExp, now); break;
+    case 14: survivor_game_update(&dgSrv, dt);    survivor_game_draw(&dgSrv, now); break;
+    case 15: battle_game_update(&dgBtl, dt);      battle_game_draw(&dgBtl, now); break;
+    case 16: world_boss_game_update(&dgBos, dt);  world_boss_game_draw(&dgBos, now); break;
+    case 17: {
+      // 上游是双人协作打砖块：update 要一个"当前按住什么"的位掩码。
+      // 单机就给 0，左右靠 set_remote_input 那套走键盘事件，不重复计数。
+      coop_breakout_game_update(&dgCop, dt, 0);
+      coop_breakout_game_draw(&dgCop, now);
+      break;
+    }
+    default: rpg_game_update(&dgRpg, dt);         rpg_game_draw(&dgRpg, now); break;
   }
-  if (done && !dgGameOver) { dgGameOver = true; dgGameFinish(); }
+  if (dgGComplete() && !dgGameOver) { dgGameOver = true; dgGameFinish(); }
 
-  // 240 方框占 60..300，底下这条带子（306..330）在圆内且不压游戏
-  fillRoundRect(144, 306, 72, 24, 12, COL(44, 50, 62));
-  drawText(180, 310, "退出", COL(226, 230, 238), 16, 1, 1);
+  // 上游 19 款都是按 240x240 / 8px 字排版写的，本机中文只能 16px，
+  // 某些界面（RPG 地图、BOSS 状态）会画到 240 之外。这里把方框外的四条
+  // 直接刷成机身色——溢出的部分被"电视外壳"挡住，不会脏到圆屏边缘。
+  dgTvMask();
+  dgTvPad();      // 先按键（铺满方框外那圈），框线再压上去
+  dgTvBezel();
+
+  // 游戏页没有独立的 toast 带（画面被上游占满），压在方框下部 246..268，
+  // 只在有提示时出现两秒。「有一半游戏上游没做暂停」，按了没反应要靠它说话。
+  if (dgToast[0] && millis() < dgToastUntil) {
+    int w = textWidth(dgToast, 16, 1) + 24;
+    if (w > 220) w = 220;
+    fillRoundRect(180 - w / 2, 246, w, 22, 11, COL(16, 22, 30));
+    drawText(180, 248, dgToast, C_WHITE, 16, 1, 1);
+  }
+
+  // 暂停遮罩：上游只把 paused 置位、自己画一句 PAUSED，这里补一层
+  if (dgGPaused()) {
+    fillRoundRect(96, 152, 168, 56, 16, COL(28, 34, 46));
+    drawText(180, 166, "暂停", COL(255, 226, 140), 16, 2, 1);
+  }
+}
+
+#define DG_LX (x - 60)
+#define DG_LY (y - 60)
+
+// 屏幕里的点击：能点格子的直接算格子，其余一律当 A
+static void dgGameCanvasTap(int x, int y) {
+  switch (dgGameId) {
+    case 0: {                                   // 4x3 卡片：12 / 43 / 54
+      int col = (DG_LX - 12) / 54, row = (DG_LY - 43) / 54;
+      if (col >= 0 && col < 4 && row >= 0 && row < 3) {
+        dgMem.cursor = (uint8_t)(row * 4 + col);
+        memory_game_handle_key(&dgMem, INPUT_KEY_A);
+      }
+      return;
+    }
+    case 1: {                                   // 四块 100x96：(16,48)(124,48)(16,154)(124,154)
+      int lx = DG_LX, ly = DG_LY;
+      if (lx >= 0 && lx < 224 && ly >= 48 && ly < 250) {
+        int lane = (lx >= 124 ? 1 : 0) + (ly >= 154 ? 2 : 0);
+        static const input_key_t k[4] = { INPUT_KEY_B, INPUT_KEY_A,
+                                          INPUT_KEY_LEFT, INPUT_KEY_RIGHT };
+        simon_game_handle_key(&dgSim, k[lane]);
+      }
+      return;
+    }
+    case 2: {                                   // 4x4 方格：16 / 47 / 53x38
+      int col = (DG_LX - 16) / 53, row = (DG_LY - 47) / 38;
+      if (col >= 0 && col < DIG_GRID_WIDTH && row >= 0 && row < DIG_GRID_HEIGHT) {
+        dgDig.cursor = (uint8_t)(row * DIG_GRID_WIDTH + col);
+        dig_game_handle_key(&dgDig, INPUT_KEY_A);
+      }
+      return;
+    }
+    case 3: {                                   // 接零食：点哪去哪（上游是按住左右）
+      int lx = DG_LX;
+      if (lx < 0) lx = 0;
+      if (lx > 218) lx = 218;
+      dgSnk.player_x = (float)lx;
+      return;
+    }
+    case 7: {                                   // 五子棋：11 路，36 / 46 / 16
+      int col = (DG_LX - 36 + 8) / 16, row = (DG_LY - 46 + 8) / 16;
+      if (col >= 0 && col < GOMOKU_BOARD_SIZE && row >= 0 && row < GOMOKU_BOARD_SIZE) {
+        dgGmk.cursor = (uint8_t)(row * GOMOKU_BOARD_SIZE + col);
+        gomoku_game_handle_key(&dgGmk, INPUT_KEY_A);
+      }
+      return;
+    }
+    default: break;
+  }
+  // 其余 15 款：点一下就是 A
+  switch (dgGameId) {
+    case 4:  dino_game_handle_key(&dgDno, INPUT_KEY_A); break;
+    case 5:  fish_game_handle_key(&dgFsh, INPUT_KEY_A); break;
+    case 6:  train_game_handle_key(&dgTrn, INPUT_KEY_A); break;
+    case 8:  flappy_game_handle_key(&dgFlp, INPUT_KEY_A); break;
+    case 9:  jump_game_handle_key(&dgJmp, INPUT_KEY_A); break;
+    case 10: parkour_game_handle_key(&dgPrk, INPUT_KEY_A); break;
+    case 11: pinball_game_handle_key(&dgPin, INPUT_KEY_A); break;
+    case 12: rhythm_game_handle_key(&dgRhy, INPUT_KEY_A); break;
+    case 13: explore_game_handle_key(&dgExp, INPUT_KEY_A); break;
+    case 14: survivor_game_handle_key(&dgSrv, INPUT_KEY_A); break;
+    case 15: battle_game_handle_key(&dgBtl, INPUT_KEY_A); break;
+    case 16: world_boss_game_handle_key(&dgBos, INPUT_KEY_A); break;
+    case 17: coop_breakout_game_handle_key(&dgCop, INPUT_KEY_A); break;
+    case 18: rpg_game_handle_key(&dgRpg, INPUT_KEY_A); break;
+    default: break;
+  }
+}
+
+// 把任意 input_key_t 喂给当前游戏（退出/暂停/方向共用一张表）
+static void dgGameKey(input_key_t k) {
+  // 先置「按住」脉冲：走位/拨板/加速这几款只读 input_is_down()，不看 handle_key()
+  dgInputPulse(k, 180);
+  switch (dgGameId) {
+    case 0:  memory_game_handle_key(&dgMem, k); break;
+    case 1:  simon_game_handle_key(&dgSim, k); break;
+    case 2:  dig_game_handle_key(&dgDig, k); break;
+    case 3:  snack_catch_handle_key(&dgSnk, k); break;
+    case 4:  dino_game_handle_key(&dgDno, k); break;
+    case 5:  fish_game_handle_key(&dgFsh, k); break;
+    case 6:  train_game_handle_key(&dgTrn, k); break;
+    case 7:  gomoku_game_handle_key(&dgGmk, k); break;
+    case 8:  flappy_game_handle_key(&dgFlp, k); break;
+    case 9:  jump_game_handle_key(&dgJmp, k); break;
+    case 10: parkour_game_handle_key(&dgPrk, k); break;
+    case 11: pinball_game_handle_key(&dgPin, k); break;
+    case 12: rhythm_game_handle_key(&dgRhy, k); break;
+    case 13: explore_game_handle_key(&dgExp, k); break;
+    case 14: survivor_game_handle_key(&dgSrv, k); break;
+    case 15: battle_game_handle_key(&dgBtl, k); break;
+    case 16: world_boss_game_handle_key(&dgBos, k); break;
+    case 17: coop_breakout_game_handle_key(&dgCop, k); break;
+    default: rpg_game_handle_key(&dgRpg, k); break;
+  }
 }
 
 static void dgGamePlayTap(int x, int y) {
-  // 玩完了上游会让按 A/B 重玩或退出；触摸上没有这两个键，点一下画面就回目录
-  bool done = (dgGameId == 0) ? dgMem.complete
-            : (dgGameId == 1) ? dgSim.complete : dgDig.complete;
-  if (done) { dgPage = 10; render(); return; }
-  if (y >= 302) { dgPage = 10; render(); return; }        // 退出
+  // 玩完了：点一下回目录（上游要按 A 或 B，触摸上没有，这里代劳）
+  if (dgGComplete()) { dgPage = 10; render(); return; }
 
-  if (dgGameId == 0) {
-    // 4x3 卡片：BOARD_X=12 / BOARD_Y=43 / 每格 54
-    int col = (x - 60 - 12) / 54, row = (y - 60 - 43) / 54;
-    if (col >= 0 && col < 4 && row >= 0 && row < 3) {
-      dgMem.cursor = (uint8_t)(row * 4 + col);
-      memory_game_handle_key(&dgMem, INPUT_KEY_A);
-    }
-  } else if (dgGameId == 1) {
-    // 四块 100x96：(16,48)(124,48)(16,154)(124,154)
-    int lx = x - 60, ly = y - 60;
-    if (lx >= 0 && lx < 224 && ly >= 48 && ly < 250) {
-      int lane = (lx >= 124 ? 1 : 0) + (ly >= 154 ? 2 : 0);
-      static const input_key_t k[4] = { INPUT_KEY_B, INPUT_KEY_A,
-                                        INPUT_KEY_LEFT, INPUT_KEY_RIGHT };
-      simon_game_handle_key(&dgSim, k[lane]);
-    }
-  } else {
-    // 4x4 方格：GRID_X=16 / GRID_Y=47 / 每格 53x38
-    int col = (x - 60 - 16) / 53, row = (y - 60 - 47) / 38;
-    if (col >= 0 && col < DIG_GRID_WIDTH && row >= 0 && row < DIG_GRID_HEIGHT) {
-      dgDig.cursor = (uint8_t)(row * DIG_GRID_WIDTH + col);
-      dig_game_handle_key(&dgDig, INPUT_KEY_A);
+  int pad = dgTvPadHit(x, y);
+  if (pad >= 0) {
+    switch (pad) {
+      case DG_TV_PAD_START: {                                            // 暂停/继续
+        bool was = dgGPaused();
+        dgGameKey(INPUT_KEY_START);
+        // 按完还不在暂停态 = 这款上游压根没做暂停（翻牌/挖宝/认路/对战那几款）
+        if (!was && !dgGPaused()) dgSay("这款没有暂停");
+        render(); return;
+      }
+      case DG_TV_PAD_LEFT:  dgGameKey(INPUT_KEY_LEFT);  render(); return;
+      case DG_TV_PAD_RIGHT: dgGameKey(INPUT_KEY_RIGHT); render(); return;
+      // 确定键在方框外，不能把坐标丢给 dgGameCanvasTap ——
+      // 「接零食」会把它当成"点哪去哪"把角色瞬移到屏幕底部。
+      case DG_TV_PAD_OK:    dgGameKey(INPUT_KEY_A);     render(); return;
+      default:
+        dgGameKey(INPUT_KEY_B);                                  // 退出
+        dgGameKey(INPUT_KEY_MENU);                               // 有的只认 MENU
+        dgGameFinish();
+        dgPage = 10; render(); return;
     }
   }
+  dgGameCanvasTap(x, y);
+}
+
+// 游戏里滑动 = 方向键（探索/幸存者/跑酷要走位）
+static bool dgGameSwipe(char dir) {
+  if (dgPage != 11) return false;
+  input_key_t k = (dir == 'U') ? INPUT_KEY_UP
+                : (dir == 'D') ? INPUT_KEY_DOWN
+                : (dir == 'L') ? INPUT_KEY_LEFT : INPUT_KEY_RIGHT;
+  dgGameKey(k);
+  return true;
 }
 
 // ------------------------------------------------------------ 主渲染
@@ -1341,9 +1857,9 @@ static void dgUiRender() {
   if (dgToast[0] && millis() < dgToastUntil) {
     int w = textWidth(dgToast, 16, 1) + 24;
     if (w > 240) w = 240;
-    // 主页：圆底 296..320 是唯一在每页都空着的横带（按钮板到 294）。
-    // 状态中心：底下两排圆键排到 314，toast 改到标题行 30（标题这时不画）。
-    int ty = (dgPage == 1) ? 30 : 298;
+    // 主页 toast 压在顶部信息条上（方框下面的 298 已经是机身了，写在那儿看不见）；
+    // 状态中心：底下两排圆键排到 314，toast 改到标题行 30。
+    int ty = (dgPage == 1) ? 30 : (dgPage == 0 ? DGP_Y + 3 : 298);
     fillRoundRect(180 - w / 2, ty, w, 22, 11, COL(16, 22, 30));
     drawText(180, ty + 2, dgToast, C_WHITE, 16, 1, 1);
   }
@@ -1377,7 +1893,7 @@ static void dgDoAction(int i) {
   switch (i) {
     case 0: dgBagFrom = 0; dgPage = 3; break;  // 苹果键 -> 背包（返回时回主页）
     case 1: dgClean(); break;
-    case 2: dgPage = 10; break;
+    case 2: dgGamePage = 0; dgPage = 10; break;   // 每次进目录都从第 1 页开始
     case 3: dgPage = 1; break;
     case 4: dgToggleSleep(); break;
   }
@@ -1413,16 +1929,16 @@ static void dgUiTap(int x, int y) {
     dgPage = 0; render(); return;
   }
 
-  // 底部 5 个动作键
+  // 底部 5 个动作键（间距 45，热区 21 不重叠）
   for (int i = 0; i < 5; i++) {
-    if (hit(x, y, DG_BTN_X0 + i * DG_BTN_DX, DG_BTN_Y, 24)) {
+    if (hit(x, y, DG_BTN_X0 + i * DG_BTN_DX, DG_BTN_Y, 21)) {
       dgDoAction(i); render(); return;
     }
   }
-  // 点顶部状态条 = 直接开状态页
-  if (y >= 208 && y <= 246) { dgPage = 1; render(); return; }
-  // 摸头：点画面里的坨坨（2x 精灵占 x116..244 / y112..240）
-  if (x > 116 && x < 244 && y > 78 && y < 210) {
+  // 点顶部状态条 = 直接开状态页（方框内 4 条微状态那条横带）
+  if (y >= DGP_Y + 28 && y <= DGP_Y + 54) { dgPage = 1; render(); return; }
+  // 摸头：点方框里的坨坨（64×64 精灵占局部 88..152 / 94..158）
+  if (x > DGP_X + 82 && x < DGP_X + 158 && y > DGP_Y + 78 && y < DGP_Y + 170) {
     dgPet(); dgSave(); render(); return;
   }
 }

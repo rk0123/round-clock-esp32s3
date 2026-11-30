@@ -30,6 +30,7 @@ extern "C" {
 #include "src/dango/divination.h"
 #include "src/dango/draw_signs.h"
 #include "src/dango/i18n.h"
+#include "src/dango/weapon.h"
 }
 
 // 上游枚举 -> 界面沿用的宏名
@@ -46,6 +47,7 @@ extern "C" {
 static pet_state_t dg;
 static pet_food_state_t dgFood;   // 食物库存（商店买进来的）
 static farm_state_t     dgFarm;   // 小菜园（上游 farm.c，8 块地按阶段解锁）
+static weapon_state_t   dgWeapon; // RPG 的武器（上游 weapon.c）
 static work_state_t     dgWork;   // 工作中心（上游 work.c）
 static travel_state_t   dgTravel; // 旅行（上游 travel.c + travel_shop.c）
 static divination_state_t dgDiv;  // 占卜（上游 divination.c + draw_signs.c）
@@ -130,6 +132,7 @@ static void dgSave() {
   dgPrefs.putBytes("dg.wk", &dgWork, sizeof(dgWork));
   dgPrefs.putBytes("dg.tv", &dgTravel, sizeof(dgTravel));
   dgPrefs.putBytes("dg.dv", &dgDiv, sizeof(dgDiv));
+  dgPrefs.putBytes("dg.wp", &dgWeapon, sizeof(dgWeapon));
   time_t now = time(nullptr);
   if (now > 1600000000) dgPrefs.putUInt("dg.ts", (uint32_t)now);
   dgPrefs.end();
@@ -452,6 +455,11 @@ static void dgInit() {
     dgPrefs.getBytes("dg.fm", &dgFarm, sizeof(dgFarm));
   else
     farm_state_default(&dgFarm);
+  if (dgPrefs.getBytesLength("dg.wp") == sizeof(dgWeapon) &&
+      weapon_state_valid(&dgWeapon))
+    dgPrefs.getBytes("dg.wp", &dgWeapon, sizeof(dgWeapon));
+  else
+    weapon_state_default(&dgWeapon);
   // 工作/旅行/占卜：块结构带内部一致性字段，读到假数据一律回默认，别信 size。
   if (dgPrefs.getBytesLength("dg.wk") == sizeof(dgWork))
     dgPrefs.getBytes("dg.wk", &dgWork, sizeof(dgWork));

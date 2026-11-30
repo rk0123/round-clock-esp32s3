@@ -4601,6 +4601,13 @@ static void pollTouch() {
     }
     // 子页/浮层优先关掉，再交给导航（一次滑动只做一件事，不会"跳过一层"）
     if (ev.type != TE_TAP) {
+      // 小游戏进行中（宠物页 11）：滑动 = 方向键。探索/幸存者/跑酷要靠方向走位，
+      // 触摸上只有"滑"这一个连续手势，所以这里先把方向吃掉，不当作返回。
+      if (curPage == P_PET) {
+        char gd = ev.type == TE_UP    ? 'U' : ev.type == TE_DOWN  ? 'D'
+                : ev.type == TE_LEFT  ? 'L' : ev.type == TE_RIGHT ? 'R' : 0;
+        if (gd && dgGameSwipe(gd)) { render(); continue; }
+      }
       // 宠物页有 12 个子页（商店/职业/农场/选种子/工作/旅行/占卜/游戏…），
       // 先按 dgBack() 逐层退，退到主页才交给跨页返回，避免"商店一下滑回应用中心"。
       if (curPage == P_PET && dgBack()) {

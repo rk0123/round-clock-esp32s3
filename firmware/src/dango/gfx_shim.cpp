@@ -20,6 +20,7 @@
 
 extern "C" {
 #include "display.h"
+#include "input.h"
 }
 
 #define DG_OX 60
@@ -84,18 +85,74 @@ void display_round_rect(int x, int y, int w, int h, int radius, uint16_t color) 
   fillRoundRect(x + DG_OX, y + DG_OY, w, h, radius, color);
 }
 
-// 精灵图：本机没有上游那套 sprite_image_t 素材（都在 24MB 生成资源里），
-// 用到精灵的游戏先不接。占位实现让它们还能编过、不至于链接失败。
+// ------------------------------------------------------------ 精灵
+// sprite_image_t 就是 {w, h, pixels}，像素是 RGB565、0xF81F 为透明色键
+// （和上游 display_sprite() 的约定一致）。数据来自 sprites_min.c —— 只抽了
+// g_sprites_dino[3][4]（主角 12 帧）和 g_sprites_scene_bg[10]（探索背景），
+// 原文件 24 MB 里其余 90 多个精灵本机用不到，不编进来。
+//
+// 直接写 FB 而不是调 setPixel：一帧 64x64 就是 4096 次，函数调用开销太大。
+static inline void shim_put(int X, int Y, uint16_t c) {
+  if ((unsigned)X < 360u && (unsigned)Y < 360u) FB[Y * 360 + X] = c;
+}
+
 void display_sprite(const sprite_image_t *sprite, int x, int y, uint8_t scale) {
-  (void)sprite; (void)x; (void)y; (void)scale;
+  if (!sprite || !sprite->pixels || scale == 0) return;
+  int X0 = x + DG_OX, Y0 = y + DG_OY;
+  for (int row = 0; row < sprite->height; row++) {
+    const uint16_t *src = sprite->pixels + (size_t)row * sprite->width;
+    for (int col = 0; col < sprite->width; col++) {
+      uint16_t c = src[col];
+      if (c == 0xF81Fu) continue;                  // 色键透明
+      if (scale == 1) {
+        shim_put(X0 + col, Y0 + row, c);
+      } else {
+        for (int dy = 0; dy < scale; dy++) {
+          int Y = Y0 + row * scale + dy;
+          for (int dx = 0; dx < scale; dx++) shim_put(X0 + col * scale + dx, Y, c);
+        }
+      }
+    }
+  }
 }
-void display_sprite_squashed(const sprite_image_t *sprite, int x, int y,
-                             uint8_t scale, uint8_t height_percent) {
-  (void)sprite; (void)x; (void)y; (void)scale; (void)height_percent;
-}
+
+// 按百分比缩放（最近邻）。上游用它把 64x64 的主角塞进 20~40px 的位置。
 void display_sprite_sized(const sprite_image_t *sprite, int x, int y,
                           uint8_t width_percent, uint8_t height_percent) {
-  (void)sprite; (void)x; (void)y; (void)width_percent; (void)height_percent;
+  if (!sprite || !sprite->pixels) return;
+  if (width_percent == 0) width_percent = 100;
+  if (height_percent == 0) height_percent = 100;
+  int dw = (int)sprite->width * width_percent / 100;
+  int dh = (int)sprite->height * height_percent / 100;
+  if (dw <= 0 || dh <= 0) return;
+  for (int dy = 0; dy < dh; dy++) {
+    int sy = dy * sprite->height / dh;
+    const uint16_t *src = sprite->pixels + (size_t)sy * sprite->width;
+    for (int dx = 0; dx < dw; dx++) {
+      uint16_t c = src[dx * sprite->width / dw];
+      if (c == 0xF81Fu) continue;
+      shim_put(x + DG_OX + dx, y + DG_OY + dy, c);
+    }
+  }
+}
+
+// 压扁：宽度按 scale 放大，高度再乘 height_percent（死亡/蹲下时用）
+void display_sprite_squashed(const sprite_image_t *sprite, int x, int y,
+                             uint8_t scale, uint8_t height_percent) {
+  if (!sprite || !sprite->pixels || scale == 0) return;
+  if (height_percent == 0) height_percent = 100;
+  int dw = (int)sprite->width * scale;
+  int dh = (int)sprite->height * scale * height_percent / 100;
+  if (dh <= 0) return;
+  for (int dy = 0; dy < dh; dy++) {
+    int sy = dy * sprite->height / dh;
+    const uint16_t *src = sprite->pixels + (size_t)sy * sprite->width;
+    for (int dx = 0; dx < dw; dx++) {
+      uint16_t c = src[dx * sprite->width / dw];
+      if (c == 0xF81Fu) continue;
+      shim_put(x + DG_OX + dx, y + DG_OY + dy, c);
+    }
+  }
 }
 
 // ------------------------------------------------------------ 文字
@@ -193,6 +250,45 @@ uint16_t display_stat_color(uint16_t value, uint16_t maximum) {
   if (pct < 55) return DISPLAY_ORANGE;
   if (pct < 85) return DISPLAY_YELLOW;
   return DISPLAY_GREEN;
+}
+
+// ------------------------------------------------------------ input 垫片
+// 本机只有一个 BOOT 键，而且它是亮屏/息屏用的，不进游戏。所有按键都由
+// pet_ui.h 在触摸事件里合成后直接喂给 *_handle_key()，所以轮询接口是空的。
+//
+// 但「按住」这一路不能空着：上游有 6 款游戏用 input_is_down() 而不是
+// handle_key() 取输入（探索/幸存者/RPG 走位、弹珠台拨板、拍翅膀加速、
+// 接零食左右）。触摸一次点击只产生一条 press、没有 release，这些键原本
+// 形同虚设 —— 按下后按 DG_HOLD_MS 保持为真，等于「点一下走一步」。
+#define DG_HOLD_MS 180
+static uint16_t sHoldMask  = 0;
+static uint32_t sHoldUntil = 0;
+
+// 由 dgGameKey() 在合成按键时调用（pet_ui.h 里按 extern "C" 声明）
+extern "C" void dgInputPulse(input_key_t key, uint16_t ms) {
+  if (key >= INPUT_KEY_COUNT) return;
+  sHoldMask  = (uint16_t)(1u << (int)key);   // 触摸不会同时按两个，后按覆盖先按
+  sHoldUntil = millis() + ms;
+}
+
+esp_err_t input_init(void) { return ESP_OK; }
+size_t    input_poll(input_event_t *events, size_t max_events) {
+  (void)events; (void)max_events; return 0;
+}
+bool input_is_down(input_key_t key) {
+  if (key >= INPUT_KEY_COUNT || sHoldMask == 0) return false;
+  if ((int32_t)(millis() - sHoldUntil) >= 0) { sHoldMask = 0; return false; }
+  return ((sHoldMask >> (int)key) & 1u) != 0;
+}
+bool input_any_down(void) {
+  if (sHoldMask == 0) return false;
+  if ((int32_t)(millis() - sHoldUntil) >= 0) { sHoldMask = 0; return false; }
+  return true;
+}
+const char *input_key_name(input_key_t key) {
+  static const char *n[INPUT_KEY_COUNT] = { "UP", "DOWN", "LEFT", "RIGHT", "A", "B",
+                                            "SELECT", "START", "MENU", "OPTION" };
+  return (key < INPUT_KEY_COUNT) ? n[key] : "?";
 }
 
 bool display_copy_framebuffer(uint16_t *destination, size_t pixel_capacity) {

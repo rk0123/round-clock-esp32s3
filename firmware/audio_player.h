@@ -186,6 +186,8 @@ static uint32_t gAudConnectGraceMs = 15000;  // 播客重定向链长，连接�
 static bool     gMuteApplied = false;        // 暂停/停止时数字静音，杜绝 DMA 回放最后一帧
 static volatile bool gVolDirty = false;
 static bool     gToneMode     = false;  // TONE 是离线自测，播完必须停，不能当电台重连
+// v3.8：当前这条是不是 TF 卡上的本地文件。只有本地文件库才能 seek（见 audioCanSeek）。
+static volatile bool gAudLocalFile = false;
 // v2.7 小智：解码出来的 PCM 直接写 I2S0 的 TX 句柄（不经库的播放器）。
 // 这段期间播放器必须是 IDLE，并且不能被「空闲静音」把 codec 音量清零。
 static std::atomic<bool> gExtPcmOn{false};
@@ -364,6 +366,41 @@ class TfTransfer {
  private:
   bool active = false;
 };
+
+// ------------------------------------------------------------------ 播客本地缓存（v3.8）
+// 库的 setFilePos() 对网络流直接 return false（Audio.cpp 里 httpRange 那条路被
+// 作者注释掉了），所以播客想拖进度只有一条路：把这一集落到 TF 卡，再当本地文件播。
+// 做法：点开某集仍然先网络直连（要秒开），后台顺手存一份到 /POD/；
+// 下次点同一集命中缓存就是本地播放 —— 时长、暂停恢复、拖进度全部正常。
+#define POD_CACHE_DIR "/POD"
+#define POD_CACHE_MIN 300000u   // 小于 300KB 的文件当半截，不算缓存
+
+static uint32_t podUrlHash(const char *url) {
+  uint32_t h = 2166136261u;                        // FNV-1a
+  for (const unsigned char *p = (const unsigned char *)url; *p; ++p) {
+    h ^= *p;
+    h *= 16777619u;
+  }
+  return h;
+}
+static void podCachePath(const char *url, char *out, size_t n) {
+  snprintf(out, n, POD_CACHE_DIR "/p%08x.m4a", (unsigned)podUrlHash(url));
+}
+static bool podCacheHit(const char *url, char *out, size_t n) {
+  if (!url || !*url) return false;
+  podCachePath(url, out, n);
+  if (!tfEnsure()) return false;
+  TfTransfer tf;
+  if (!tf) return false;
+  File f = SD_MMC.open(out);
+  if (!f) return false;
+  size_t sz = f.size();
+  f.close();
+  return sz > POD_CACHE_MIN;
+}
+// 由 main.cpp 的 netTask 实现（那里才有 TLS 缓冲）
+extern void podCacheQueue(const char *url);
+static volatile int gPodDlPct = -1;                // -1 空闲 / 0..100 下载中 / 101 失败
 
 static bool tfIsAudio(const String &n) {
   String l = n; l.toLowerCase();
@@ -793,18 +830,29 @@ static bool audStart(int idx) {
   if (gSrc == AS_TF) {
     if (!tfEnsure()) { Serial.println("[AUD] TF not available"); gAudioState = A_ERROR; return false; }
     ok = gAudio->connecttoFS(SD_MMC, t->url);
+    gAudLocalFile = true;
     gConnected = false;
     Serial.printf("[AUD] TF %d/%d '%s' -> %s\n", idx + 1, (int)gTfN, t->name, ok ? "OK" : "FAILED");
   } else {
     if (!wifiOK) { Serial.println("[AUD] no WiFi"); gAudioState = A_ERROR; return false; }
-    ok = gAudio->connecttohost(t->url);
-    if (!ok) {                              // socket 释放竞态：等一下再试一次
-      vTaskDelay(pdMS_TO_TICKS(180));
+    char cache[48];
+    if (gSrc == AS_POD && podCacheHit(t->url, cache, sizeof(cache))) {
+      // 上次已经下完 —— 当本地文件播，进度条就能拖了
+      ok = gAudio->connecttoFS(SD_MMC, cache);
+      gAudLocalFile = true;
+      Serial.printf("[AUD] POD cache hit %s -> %s\n", cache, ok ? "OK" : "FAILED");
+    } else {
       ok = gAudio->connecttohost(t->url);
+      if (!ok) {                            // socket 释放竞态：等一下再试一次
+        vTaskDelay(pdMS_TO_TICKS(180));
+        ok = gAudio->connecttohost(t->url);
+      }
+      gAudLocalFile = false;
+      if (gSrc == AS_POD && ok) podCacheQueue(t->url);   // 后台存一份，供下次拖动
+      Serial.printf("[AUD] %s %d/%d '%s' -> %s\n", AUD_SRC_NAME[gSrc], idx + 1,
+                    audCount(gSrc), t->name, ok ? "connecting" : "FAILED");
     }
     gConnected = ok;
-    Serial.printf("[AUD] %s %d/%d '%s' -> %s\n", AUD_SRC_NAME[gSrc], idx + 1,
-                  audCount(gSrc), t->name, ok ? "connecting" : "FAILED");
   }
   gAudioState = ok ? A_CONNECTING : A_ERROR;
   gToneMode = false;
@@ -819,6 +867,7 @@ static bool audStart(int idx) {
 static void audStop() {
   if (gAudioReady) gAudio->stopSong();
   gAudioState = A_IDLE; gConnected = false;
+  gAudLocalFile = false;
   gAudRetryAt = 0; gAudRetry = 0;
   Serial.println("[AUD] stop");
 }
@@ -1141,9 +1190,13 @@ static void audioVolume(int v)            { audSend(AQ_VOL, constrain(v, 0, 21))
 // v3.1：外圈进度环拖动。只有本地文件能真正跳（库限制，见 AQ_SEEK 注释）；
 // 电台是直播流没有时长，播客是网络流，两者都给 false，UI 据此不响应拖动。
 static bool audioCanSeek() {
-  return gAudioReady && gAudioState != A_IDLE && gAudioState != A_CONNECTING &&
-         gAudDuration > 1 && gSrc != AS_POD;
+  if (!gAudioReady || gAudioState == A_IDLE || gAudioState == A_CONNECTING) return false;
+  if (gAudDuration < 2) return false;
+  // 电台是直播流没有时长；播客只有落在 TF 卡上（= 本地文件）才能真正跳
+  return gAudLocalFile;
 }
+// 正在为这条播客补缓存（下载中返回 0..100，其余 -1）
+static int audioPodCachePct() { return gPodDlPct; }
 static void audioSeekSeconds(uint32_t sec) { audSend(AQ_SEEK, (int)sec); }
 static void audioSetSource(int s)         { audSend(AQ_SOURCE, s); }
 static void audioRescanTF()               { audSend(AQ_RESCAN_TF); }
@@ -1197,6 +1250,10 @@ static const char *audioTrackName(int s, int i) {
 static const char *audioCurrentName() {
   AudTrack *t = audTrackAt(gSrc, gIdx);
   return t ? t->name : "NO TRACK";
+}
+static const char *audioCurrentUrl() {
+  AudTrack *t = audTrackAt(gSrc, gIdx);
+  return t ? t->url : "";
 }
 static bool    audioTfReady()      { return gTfN > 0; }
 static uint32_t audioElapsed()     { return gAudElapsed; }

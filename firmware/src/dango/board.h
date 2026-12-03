@@ -3,8 +3,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "driver/i2c_master.h"
 #include "esp_err.h"
+
+/* Arduino ESP32 core 3.0.7 基于 IDF 5.1，没有 5.2 的 driver/i2c_master.h。
+   上游只有 drivers 层用这个句柄，UI/APP 层从不解引用，所以这里退化成 void*。 */
+#if defined(__has_include)
+#if __has_include("driver/i2c_master.h")
+#include "driver/i2c_master.h"
+#else
+typedef void *i2c_master_bus_handle_t;
+#endif
+#else
+typedef void *i2c_master_bus_handle_t;
+#endif
 
 #if defined(DIGIPET_BOARD_DANGO_BOY)
 #include "boards/dango_boy/board_config.h"

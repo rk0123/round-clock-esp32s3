@@ -50,8 +50,6 @@ extern uint8_t Touch_interrupts;
 
 #include "ui_kit.h"       // 二期统一 UI 组件（页面底 / 圆键 / 胶囊键 / 蛋形）
 #include "pet.h"          // WorkBuddy Buddy 七态桌面伙伴（旧拓麻歌子见 pet_v29_sealed.h）
-#include "pet_dango.h"    // v3.3 坨坨：养成内核移植自 gitee digipet_-esp32
-#include "pet_sprites.h"  // 上游像素素材（RGB565，色键 0xF81F）
 #include "buddy_cloud.h"  // 云端推送源：WiFi 轮询 /api/state + 回传 OK/NO
 #include "words.h"        // v1.0 百词斩式背单词（内含 wordbank.h）
 #include "mic_recorder.h" // v1.0 ES7210 双麦录音（官方驱动）
@@ -160,7 +158,7 @@ struct BatteryState {
   uint32_t lastMs = 0;
 };
 static BatteryState gBat;
-// 坨坨主页：240x240 画面 1:1 居中 + 圆屏虚拟按键（要读 gBat，所以必须在这儿 include）
+// 坨坨页：上游 1:1 复刻 + 圆屏边缘虚拟按键（要读 gBat，所以必须在这儿 include）
 #include "pet_ui.h"
 static int gBatFail = 0;      // 连续读取失败次数（v3.0 去抖，3 次才判无效）
 // 验收注入：串口 BATF <soc> [chg] 可强制电量显示（-1 = 用真实读数），
@@ -1311,13 +1309,200 @@ static void netPollConnection() {
   }
 }
 
+// ---------------------------------------------------------------- 播客缓存下载（v3.8）
+// 目的：让播客拖得动进度。库的 setFilePos() 只对本地文件有效，所以把这一集
+// 完整存到 TF 卡的 /POD/ 下，下次点同一集就是本地播放。
+//
+// 跑在 netTask 里（TLS 需要两块 16KB 连续内部 RAM，只有这个任务有预算），
+// 分块读分块写：每轮最多 32KB，写完立刻放开 TF 锁 —— 音频任务在放 TF 歌曲时
+// 只会短暂等锁，不会被一次 30MB 的写入卡住。
+#define POD_DL_CHUNK 8192
+static char      gPodDlUrl[AUD_URL_LEN];
+static char      gPodDlFinal[48];
+static char      gPodDlPart[52];
+static volatile bool gPodDlWant = false;
+static volatile bool gPodDlRun  = false;
+static WiFiClientSecure *gPodDlCli = nullptr;
+static HTTPClient       *gPodDlHttp = nullptr;
+static File      gPodDlFile;
+static uint32_t  gPodDlTotal = 0, gPodDlDone = 0;
+
+static void podCacheCleanup(bool keep) {
+  if (gPodDlFile) gPodDlFile.close();
+  if (gPodDlHttp) { gPodDlHttp->end(); delete gPodDlHttp; gPodDlHttp = nullptr; }
+  if (gPodDlCli) { gPodDlCli->stop(); delete gPodDlCli; gPodDlCli = nullptr; }
+  if (!keep) {
+    TfTransfer tf;
+    if (tf && SD_MMC.exists(gPodDlPart)) SD_MMC.remove(gPodDlPart);
+  } else {
+    TfTransfer tf;
+    if (tf) {
+      if (SD_MMC.exists(gPodDlFinal)) SD_MMC.remove(gPodDlFinal);
+      SD_MMC.rename(gPodDlPart, gPodDlFinal);
+    }
+  }
+  gPodDlRun = false;
+}
+
+// 最多留 6 集，超了删最旧的 —— TF 卡还要放录音和曲库，别让播客吃满
+#define POD_CACHE_KEEP 6
+static void podCachePrune() {
+  TfTransfer tf;
+  if (!tf) return;
+  File dir = SD_MMC.open(POD_CACHE_DIR);
+  if (!dir || !dir.isDirectory()) return;
+  struct Ent { time_t t; char name[40]; } list[24];
+  int n = 0;
+  for (File f = dir.openNextFile(); f && n < 24; f = dir.openNextFile()) {
+    if (!f.isDirectory()) {
+      const char *nm = f.name();
+      const char *base = strrchr(nm, '/');
+      base = base ? base + 1 : nm;
+      list[n].t = f.getLastWrite();
+      strncpy(list[n].name, base, sizeof(list[n].name) - 1);
+      list[n].name[sizeof(list[n].name) - 1] = 0;
+      n++;
+    }
+    f.close();
+  }
+  dir.close();
+  if (n <= POD_CACHE_KEEP) return;
+  for (int i = 1; i < n; i++) {                    // 按修改时间升序
+    Ent cur = list[i];
+    int j = i - 1;
+    while (j >= 0 && list[j].t > cur.t) { list[j + 1] = list[j]; j--; }
+    list[j + 1] = cur;
+  }
+  for (int i = 0; i < n - POD_CACHE_KEEP; i++) {
+    char full[56];
+    snprintf(full, sizeof(full), POD_CACHE_DIR "/%s", list[i].name);
+    SD_MMC.remove(full);
+    Serial.printf("[POD] prune %s\n", list[i].name);
+  }
+}
+
+// 由 audStart()（音频任务上下文）调用：登记一集待缓存
+void podCacheQueue(const char *url) {
+  if (!url || !*url) return;
+  if (gPodDlWant || gPodDlRun) return;              // 一次只下一个，别把网络占满
+  if (!tfEnsure()) return;
+  podCachePath(url, gPodDlFinal, sizeof(gPodDlFinal));
+  {
+    TfTransfer tf;
+    if (tf && SD_MMC.exists(gPodDlFinal)) return;   // 已经有了
+  }
+  strncpy(gPodDlUrl, url, sizeof(gPodDlUrl) - 1);
+  gPodDlUrl[sizeof(gPodDlUrl) - 1] = 0;
+  snprintf(gPodDlPart, sizeof(gPodDlPart), "%s.part", gPodDlFinal);
+  gPodDlWant = true;
+  gPodDlPct = 0;
+  Serial.printf("[POD] cache queued\n");
+}
+
+// netTask 每轮调一次；一轮最多搬 32KB
+static void podCacheStep() {
+  if (!gPodDlWant) return;
+  if (!wifiOK.load() || netBusy.load()) return;
+
+  if (!gPodDlRun) {                                  // ---- 建连
+    tfEnsure();
+    {
+      // 只在"开文件"这一下握卡锁。后面 TLS 握手 + GET 要几秒到十几秒，
+      // 整段握着会把音频任务和录音全堵死。
+      TfLock lk;
+      if (!lk) return;
+      if (!SD_MMC.exists(POD_CACHE_DIR)) SD_MMC.mkdir(POD_CACHE_DIR);
+      gPodDlFile = SD_MMC.open(gPodDlPart, FILE_WRITE);
+    }
+    if (!gPodDlFile) {
+      Serial.println("[POD] open part failed");
+      gPodDlWant = false; gPodDlPct = 101; return;
+    }
+    gPodDlCli = new WiFiClientSecure();
+    cloudUseCaBundle(*gPodDlCli);
+    gPodDlCli->setHandshakeTimeout(10);
+    gPodDlHttp = new HTTPClient();
+    gPodDlHttp->setConnectTimeout(8000);
+    gPodDlHttp->setTimeout(15000);
+    gPodDlHttp->setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    gPodDlHttp->addHeader("User-Agent", "esp32-round-clock/1.0");
+    if (!gPodDlHttp->begin(*gPodDlCli, gPodDlUrl)) {
+      Serial.println("[POD] begin failed");
+      podCacheCleanup(false); gPodDlWant = false; gPodDlPct = 101; return;
+    }
+    int code = gPodDlHttp->GET();
+    if (code != 200) {
+      Serial.printf("[POD] HTTP %d\n", code);
+      podCacheCleanup(false); gPodDlWant = false; gPodDlPct = 101; return;
+    }
+    // 播客 CDN 走 chunked，getSize() 经常返回 -1（0xFFFFFFFF）。当成 0 处理，
+    // 否则百分比永远 0%，界面上一直"缓存中 0%"，看着像卡死了。
+    const int64_t declared = (int64_t)gPodDlHttp->getSize();
+    gPodDlTotal = declared > 0 ? (uint32_t)declared : 0;
+    gPodDlDone  = 0;
+    gPodDlRun   = true;
+    Serial.printf("[POD] downloading %s%u bytes\n",
+                  gPodDlTotal ? "" : "unknown, first ", (unsigned)gPodDlTotal);
+    Serial.printf("[POD] internal heap free=%u (LCD 的 SPI DMA 也要吃这块)\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return;
+  }
+
+  // ---- 搬数据
+  WiFiClient *st = gPodDlHttp->getStreamPtr();
+  uint32_t budget = 16 * POD_DL_CHUNK;      // 一轮 128KB，别让 5ms 的节拍把吞吐压死
+  // 8KB 缓冲放 PSRAM：内部 RAM 要留给 LCD 的 SPI DMA 和 TLS。
+  static uint8_t *buf = nullptr;
+  if (!buf) buf = (uint8_t *)heap_caps_malloc(POD_DL_CHUNK, MALLOC_CAP_SPIRAM);
+  if (!buf) { gPodDlWant = false; gPodDlPct = 101; return; }
+  while (budget > 0) {
+    int avail = st->available();
+    if (avail <= 0) break;
+    int want = avail < POD_DL_CHUNK ? avail : POD_DL_CHUNK;
+    int got = st->read(buf, want);
+    if (got <= 0) break;
+    {
+      TfLock lk;                                     // 只在真正写卡时握锁
+      if (lk && gPodDlFile) gPodDlFile.write(buf, got);
+    }
+    gPodDlDone += got;
+    budget -= got;
+  }
+
+  if (gPodDlTotal) {
+    gPodDlPct = (int)((uint64_t)gPodDlDone * 100 / gPodDlTotal);
+    if (gPodDlPct > 99) gPodDlPct = 99;
+  } else {
+    gPodDlPct = -2;                    // -2 = 在下载，但服务器没给总长度
+  }
+
+  const bool eof = (gPodDlTotal && gPodDlDone >= gPodDlTotal) ||
+                   (!st->connected() && st->available() <= 0);
+  if (eof) {
+    const bool okSize = gPodDlDone > POD_CACHE_MIN;
+    podCacheCleanup(okSize);
+    gPodDlWant = false;
+    gPodDlPct = okSize ? 100 : 101;
+    Serial.printf("[POD] cache %s (%u bytes)\n", okSize ? "done" : "too small",
+                  (unsigned)gPodDlDone);
+    if (okSize) {
+      gPodDlPct = -1;                // 完成即回空闲，界面上不用一直挂个 100
+      podCachePrune();
+    }
+  }
+}
+
 // 串行执行固件自己的 HTTPS 和语音请求，避免同时申请两份 TLS 缓冲。
 static void netTask(void *) {
   bool preferWeather = false;
   for (;;) {
+    // 播客缓存排在最前面：一集播客动辄上百 MB，如果排到天气后面，
+    // 每次天气超时（实测 open-meteo / met.no 经常连不上，各要好几秒）
+    // 就把下载饿成 40KB/s，一集要下一小时。
+    podCacheStep();
     // Buddy 云端推送源：5s 轮询，内部自己限速；TLS 与决策回传都在这里做
     wbCloudPoll();
-    if (!cloudPollJobs() && wifiOK.load() && !netBusy.load()) {
+    if (!cloudPollJobs() && wifiOK.load() && !netBusy.load() && !gPodDlRun) {
       const uint32_t now = millis();
       const uint32_t wxAt = lastWx.load(), adsbAt = lastAdsb.load();
       const bool wxDue = !wxAt || now - wxAt >= (wx.live ? WX_REFRESH_MS : NET_RETRY_WX_MS);
@@ -1332,7 +1517,7 @@ static void netTask(void *) {
         preferWeather = true;
       }
     }
-    delay(100);
+    delay(gPodDlRun ? 5 : 100);
   }
 }
 
@@ -1834,9 +2019,12 @@ static void renderMusic() {
   // v3.1：拖动中进度跟手指走，抬手才真正 seek（gRingSeekTo 由 loop 消费）
   const int dragPm = gRingDragPm;
   if (dragPm >= 0) prog = dragPm / 1000.0f;
+  // v3.8：能不能真跳由 audioCanSeek 说了算（只有 TF 本地文件、以及缓存完的播客）。
+  // 不能跳的时候环画成暗铜色，一眼就知道"这个环现在拖不动"，而不是拖完才弹提示。
+  const bool canSeek = audioCanSeek();
   circle(180, 180, 170, COL(44, 53, 72));
   arcRing(180, 180, 170, 0, (int)(RING_SPAN * prog), dragPm >= 0 ? 5 : 3,
-          dragPm >= 0 ? C_YELLOW : C_ORANGE);
+          dragPm >= 0 ? C_YELLOW : (canSeek ? C_ORANGE : COL(112, 84, 58)));
   if (dragPm >= 0) {                      // 环末端加一颗把手，明确"现在是拖着的"
     const float ra = (float)dragPm * RING_SPAN / 1000.0f * 0.01745329f;
     fillCircle(180 + (int)(RING_R * cosf(ra)), 180 + (int)(RING_R * sinf(ra)), 7, C_WHITE);
@@ -1891,6 +2079,14 @@ static void renderMusic() {
     drawText(180, 244, jb, COL(255, 206, 84), 16, 1, 1);
   } else if (job == 1) {
     drawText(180, 244, "正在换源", COL(255, 206, 84), 16, 1, 1);
+  } else if (isPod && audioPodCachePct() >= 0) {
+    // 这一集正在往 TF 卡里存 —— 存完再点就是本地文件，进度环就能拖了
+    char cb[40];
+    snprintf(cb, sizeof(cb), "缓存中 %d%% 完成后可拖", audioPodCachePct());
+    drawText(180, 244, cb, COL(255, 206, 84), 16, 1, 1);
+  } else if (isPod && audioPodCachePct() == -2) {
+    // chunked 响应，服务器没给总长度 —— 只能说"在下"，不能报百分比
+    drawText(180, 244, "正在缓存 完成后可拖", COL(255, 206, 84), 16, 1, 1);
   } else {
     drawText(180, 250, subFit, COL(160, 176, 198), 12, 1, 1);
   }
@@ -3595,7 +3791,6 @@ bool cfgExtra(const String &raw) {
     if (n < 0) n = 0;
     curPage = (Page)(n % PAGE_COUNT);
     detailIdx = -1;
-    if (curPage == P_PET) dgPage = 0;   // 从别处进宠物页一律回主页，别停在上次的状态/商店
     render();
     Serial.printf("[UI] page -> %d\n", (int)curPage);
     return true;
@@ -3836,11 +4031,8 @@ bool cfgExtra(const String &raw) {
       up == "PETDIZZY" || up == "PETHEART" || up.startsWith("PETJSON ")) {
     petCmd(raw); return true;
   }
-  // v3.3 团子精灵：DANGO / DANGOFEED / DANGOCLEAN / DANGOPET / DANGOSLEEP
-  //                 / DANGOSTAGE n / DANGOSICK n / DANGOCURE / DANGORESET
-  // 坨坨的全部命令：养成(DANGO*)、农场(FARM*)、工作(WORK*)、旅行(TRAVEL*)、占卜(DIV*)
-  if (up.startsWith("DANGO") || up.startsWith("FARM") || up.startsWith("WORK") ||
-      up.startsWith("TRAVEL") || up.startsWith("DIV")) { dgCmd(raw); return true; }
+  // v3.8：坨坨整体交给上游（app_controller/ui），v3.3 那套自绘调试命令
+  // （DANGO* / FARM* / WORK* / TRAVEL* / DIV*）已经没有对应的实现，一并撤掉。
   // 云端推送源：WBCLOUD <url> <token> / WBCLOUDOFF / WBCLOUDSTAT / WBCLOUDNOW
   if (up.startsWith("WBCLOUD ")) {
     String rest = raw.substring(8);
@@ -3916,6 +4108,54 @@ bool cfgExtra(const String &raw) {
     return true;
   }
   if (up == "PODCLEAR") { audioPodClear(); Serial.println("[CFG] podcast list cleared"); return true; }
+  if (up.startsWith("SWIPE")) {   // SWIPE x1 y1 x2 y2  验收用：往触摸队列塞一条滑动手势
+    int a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(raw.c_str() + 5, "%d %d %d %d", &a, &b, &c, &d) == 4) {
+      injectSwipe(a, b, c, d);
+      Serial.printf("[CFG] swipe %d,%d -> %d,%d\n", a, b, c, d);
+    } else {
+      Serial.println("[CFG] usage: SWIPE x1 y1 x2 y2");
+    }
+    return true;
+  }
+  if (up == "APPBOOT") {   // 验收用：启动上游宠物应用并切到宠物页
+    curPage = P_PET;
+    render();
+    Serial.printf("[APP] upstream pet booted, screen=%d\n", dgUpstreamScreen());
+    return true;
+  }
+  if (up.startsWith("DGPAD")) {   // DGPAD <0..4> [long]  验收用：模拟边角料按键
+    int k = up.substring(5).toInt();
+    bool lg = up.endsWith("long");
+    if (k < 0 || k > 4) { Serial.println("[CFG] usage: DGPAD 0..4 [long]"); return true; }
+    dgPadKey(k, lg);
+    render();
+    Serial.printf("[CFG] dgpad %d long=%d screen=%d\n", k, (int)lg, dgUpstreamScreen());
+    return true;
+  }
+  if (up.startsWith("DGSCREEN ")) {   // 验收用：直接跳上游屏幕（0 主页 / 14 街机 / 15 游戏）
+    int n = up.substring(9).toInt();
+    dgUpstreamSetScreen(n);
+    render();
+    Serial.printf("[CFG] dg screen -> %d\n", dgUpstreamScreen());
+    return true;
+  }
+  if (up == "DGINFO") {           // 当前上游屏幕 / 能不能跳 / 缓存进度
+    Serial.printf("[CFG] dg screen=%d seek=%d local=%d cache=%d%%\n",
+                  dgUpstreamScreen(), (int)audioCanSeek(), (int)gAudLocalFile,
+                  audioPodCachePct());
+    Serial.printf("[CFG] pod want=%d run=%d done=%uKB total=%uKB iram=%u\n",
+                  (int)gPodDlWant, (int)gPodDlRun,
+                  (unsigned)(gPodDlDone / 1024), (unsigned)(gPodDlTotal / 1024),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    return true;
+  }
+  if (up == "PODCACHE") {         // 验收用：给当前播客手动排一次缓存
+    const char *u = audioCurrentUrl();
+    if (u && *u) { podCacheQueue(u); Serial.printf("[CFG] pod cache queued\n"); }
+    else Serial.println("[CFG] no current url");
+    return true;
+  }
   if (up == "BATF" || up.startsWith("BATF ")) {   // 验收用：强制电量显示，BATF -1 恢复真实读数
     int a = -1, b = 0;
     sscanf(up.c_str() + 4, "%d %d", &a, &b);
@@ -4498,7 +4738,7 @@ static void handleTap(int x, int y) {
 // 芯片内置手势引擎对轻扫不敏感，且原来每个中断只读一帧、采样率还跟着 UI 重绘走
 // （表盘 4fps），一次快速滑动可能整帧被漏掉 —— 这就是"滑动不大灵"。
 // 现在改成独立任务 100Hz 读原始坐标，抬手时按位移自己判定方向，阈值也更宽松。
-enum TouchEv : uint8_t { TE_NONE = 0, TE_TAP, TE_UP, TE_DOWN, TE_LEFT, TE_RIGHT };
+enum TouchEv : uint8_t { TE_NONE = 0, TE_TAP, TE_UP, TE_DOWN, TE_LEFT, TE_RIGHT, TE_LONG };
 struct TouchEvent { uint8_t type; int16_t x, y; int16_t dx, dy; uint16_t dt; };
 static QueueHandle_t gTouchQ = nullptr;
 
@@ -4506,9 +4746,11 @@ static QueueHandle_t gTouchQ = nullptr;
 #define TOUCH_TAP_PX   18      // 总位移 ≤18px 算点击
 #define TOUCH_SWIPE_MS 1400    // 慢慢拖也算滑动
 #define TOUCH_TAP_MS   600
+#define TOUCH_LONG_MS  700     // 按住不动 ≥700ms = 长按（上游 compact 三键的"长按 OK"）
 
 static void touchTask(void *) {
   bool down = false;
+  bool longSent = false;
   int sx = 0, sy = 0, lx = 0, ly = 0;
   uint32_t tDown = 0;
   for (;;) {
@@ -4529,7 +4771,7 @@ static void touchTask(void *) {
     uint32_t now = millis();
     if (pts > 0) {
       if (!down) {
-        down = true; sx = rx; sy = ry; tDown = now;
+        down = true; longSent = false; sx = rx; sy = ry; tDown = now;
         // v3.1：落点在进度环带上且当前曲目可跳 -> 进入拖动模式。
         // 拖环期间不再产生 TAP/SWIPE，否则松手会被当成"翻页"。
         if (gRingArmed && ringHit(rx, ry)) {
@@ -4540,6 +4782,18 @@ static void touchTask(void *) {
       if (gRingDragging) {
         const int pm = ringPermille(rx, ry);
         if (pm >= 0) gRingDragPm = pm;    // 滑过缺口时保持上一个值，别突然跳回 0
+      }
+      // 按住不动超过 700ms：立刻补一条长按。上游的"长按 OK 打开菜单/返回"
+      // 是按住期间就要生效的，等松手再发已经晚了。
+      if (!longSent && !gRingDragging) {
+        int ddx = rx - sx, ddy = ry - sy;
+        if (ddx * ddx + ddy * ddy <= TOUCH_TAP_PX * TOUCH_TAP_PX &&
+            now - tDown >= TOUCH_LONG_MS) {
+          TouchEvent ev = {TE_LONG, (int16_t)sx, (int16_t)sy, 0, 0,
+                           (uint16_t)(now - tDown)};
+          if (gTouchQ) xQueueSend(gTouchQ, &ev, 0);
+          longSent = true;
+        }
       }
       lx = rx; ly = ry;
     } else if (down) {
@@ -4559,7 +4813,7 @@ static void touchTask(void *) {
       if (m >= TOUCH_SWIPE_PX && dt <= TOUCH_SWIPE_MS) {
         if (adx > ady) ev.type = (dx > 0) ? TE_RIGHT : TE_LEFT;
         else           ev.type = (dy > 0) ? TE_DOWN  : TE_UP;
-      } else if (m <= TOUCH_TAP_PX && dt <= TOUCH_TAP_MS) {
+      } else if (!longSent && m <= TOUCH_TAP_PX && dt <= TOUCH_TAP_MS) {
         ev.type = TE_TAP;
       }
       if (ev.type != TE_NONE && gTouchQ) xQueueSend(gTouchQ, &ev, 0);
@@ -4592,9 +4846,21 @@ static void pollTouch() {
     if (gLocked) {
       continue;
     }
-    // v2.0 导航：除表盘外所有入口都在应用中心里。
-    // 下拉呼出设置只在表盘上生效（应用里下拉 = 返回应用中心，别抢手势）。
-    if (isSettingsPull(ev) && curPage == P_ANALOG) {
+    // 长按优先：宠物页的「长按确定」= 上游打开菜单/返回上一层。
+    // 必须挡在下面所有滑动分支前面，否则会被当成"退一层"。
+    if (ev.type == TE_LONG) {
+      if (curPage == P_PET) { dgUiLong(ev.x, ev.y); render(); }
+      Serial.printf("[UI] long %d,%d page=%d\n", ev.x, ev.y, curPage);
+      continue;
+    }
+    // v3.8：下拉呼出设置从"只在表盘"放开到所有页面。
+    // 之前只有表盘认这个手势，在音乐页往下拉会被当成"退一层"直接甩回应用中心，
+    // 手感上就是"这个界面的下拉菜单失灵"。排除三类页面：
+    //   P_PET     —— 它有一整套自己的手势（滑动=方向键/退一层）
+    //   P_SETTINGS—— 已经在设置里，下拉没有意义
+    //   P_WIFI    —— 键盘态下拉是"取消输入回列表"，别被抢走
+    if (isSettingsPull(ev) && curPage != P_PET &&
+        curPage != P_SETTINGS && curPage != P_WIFI) {
       Serial.printf("[UI] pulldown -> settings (from page %d)\n", (int)curPage);
       enterSettings();
       continue;
@@ -4728,7 +4994,8 @@ void setup() {
   cfgLoad();                  // NVS 覆盖 config.h 默认值
   cloudLoadCreds();           // 百炼凭据（必须在这里读，全局构造时 NVS 还没 init）
   petInit();                  // WorkBuddy Buddy：从 NVS 读回状态
-  dgInit();                   // v3.3 团子精灵：读档 + 离线追赶
+  // 坨坨（上游宠物应用）改成首次进宠物页时懒启动：它要一次性把 95 张精灵
+  // 解压到 PSRAM（2.65MB），开机就做会拖慢启动并且白白占着内存。
   wbCloudInit();              // 云端推送源 URL/token（未配置则维持串口 DEMO）
   wordInit();                 // v1.0 背单词：读回词书与进度
   todoLoad();                 // v1.0 云端 AI：读回 Todo 清单
@@ -4833,7 +5100,6 @@ void loop() {
   pomoTick();
   pollButton();               // 右上实体 BOOT 键：按一下 息屏 / 亮屏
   pollTouch();
-  dgBgTick();                 // 坨坨：上班/旅行按秒推进（与当前页面无关，内部节流 1s）
   cloudApplyJobs();           // 语音结果、待办存盘都由主循环处理
   recPollSave();              // 每轮写一块，触摸和渲染可以继续
   aiVoicePoll();              // 录音中：刷新电平条 + 20s 上限自动停
@@ -4883,9 +5149,17 @@ void loop() {
         showToast(tb);
         Serial.printf("[UI] ring seek -> %d/1000 = %us/%us\n", pm, (unsigned)sec, (unsigned)d);
       } else {
-        // 播客是网络 m4a 流：跳转要重新解析 MP4 索引，库做不到（见 AQ_SEEK 注释）
-        showToast("播客不支持跳转");
-        Serial.printf("[UI] ring seek rejected: src=%d not seekable\n", (int)audioSource());
+        // 网络流跳不了（库的 setFilePos 只吃本地文件）。v3.8 起播客会在后台把这一集
+        // 存进 TF 卡，存完再点就是本地播放、进度随便拖 —— 所以这里说的是"等缓存完"
+        // 而不是"不支持"。
+        int pct = (audioSource() == AS_POD) ? audioPodCachePct() : -1;
+        char tb[40];
+        if (pct == -2)             snprintf(tb, sizeof(tb), "正在缓存 稍后可拖");
+        else if (pct >= 0 && pct <= 100) snprintf(tb, sizeof(tb), "缓存 %d%% 完成后可拖", pct);
+        else                       snprintf(tb, sizeof(tb), "网络音源 稍后可拖");
+        showToast(tb);
+        Serial.printf("[UI] ring seek rejected: src=%d cached=%d\n",
+                      (int)audioSource(), pct);
       }
       render();
     }
@@ -4937,8 +5211,7 @@ void loop() {
   else if (curPage == P_RADAR) interval = 70;               // 扫描线 ~14 fps
   else if (curPage == P_POMO && pomo.running) interval = 200;
   else if (curPage == P_CHAT && xzChatActive()) interval = 180;  // 状态点/电平条要跟手
-  else if (curPage == P_PET)
-    interval = (dgPage == 11) ? 60 : (gPetScroll ? 120 : 200);   // 小游戏 16fps；其它 5fps
+  else if (curPage == P_PET) interval = 70;   // 上游 UI + 1.5x 放大，14fps 是 QSPI 带宽下的稳态
   else if (gAiState == AVS_RECORDING) interval = 250;        // 录音：电平条 4fps
   if (now - lastDraw >= interval) { lastDraw = now; render(); }
   else delay(1);

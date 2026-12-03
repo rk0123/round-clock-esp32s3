@@ -13,6 +13,7 @@ SHOT 是把整个帧缓冲原样打进串口，如果这期间 netTask / audioTa
 """
 import sys
 import time
+import re
 import serial
 from PIL import Image
 
@@ -191,6 +192,10 @@ def main():
         send(s, "PAGE " + tgt)
         time.sleep(0.6)
     for e in extras:                   # 例如 11 "TAP 228 272" "TAP 96 263"
+        m = re.match(r"WAIT:(\d+)", e)   # "WAIT:3" 只等待，不发命令
+        if m:
+            time.sleep(int(m.group(1)))
+            continue
         send(s, e)
         time.sleep(0.7)
     fb = grab(s)

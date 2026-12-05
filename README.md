@@ -12,7 +12,7 @@
 |---|---|---|
 | ![](docs/screenshots/04-radar.png) | ![](docs/screenshots/05-pomodoro.png) | ![](docs/screenshots/08-xiaozhi.png) |
 
-| 坨坨主页（画面 1.1 倍铺开） | 街机目录（240 方屏 + 四周虚拟键） |
+| 团子主页（画面 1.1 倍铺开） | 街机目录（240 方屏 + 四周虚拟键） |
 |---|---|
 | ![](docs/screenshots/09-dango-home.png) | ![](docs/screenshots/10-dango-arcade.png) |
 
@@ -106,7 +106,7 @@
 响应时长与 token 累计（每 5 万一级）存 NVS。没有桥接器时 DEMO 模式自己循环演示。
 旧版拓麻歌子宠物已封存为 `firmware/pet_v29_sealed.h`。
 
-**⑨ 坨坨宠物（Dango）** — [digipet_-esp32](https://gitee.com/weixiaoyixiahaha/digipet_-esp32) 的
+**⑨ 团子宠物（Dango）** — [digipet_-esp32](https://gitee.com/weixiaoyixiahaha/digipet_-esp32) 的
 **源码级移植**，不是照着重画：上游 `ui/ app/ core/ events/ drivers/ games/` 原样收进
 `firmware/src/dango/`（C 代码在 C++ 里用 `extern "C"` 包一层直接编），界面全部走上游自己的
 `display_*` 绘图 API。本项目只提供一个垫片 `src/dango/gfx_shim.cpp`：上游按 240×240 画到
@@ -124,6 +124,11 @@ PSRAM 画布，垫片负责换算到 360 圆屏，并把上游 16×16 点阵字�
 内容全在：三颗蛋孵化、喂食 / 清洁 / 旅行 / 工作、64 种食物 + 37 种作物、职业系统、
 **19 款小游戏**（贪吃、节奏、弹珠、赛车…）、天气联动。95 张精灵图 RLE 压到 266 KB 放 flash，
 开机解压进 PSRAM（2.65 MB）。
+
+**全量中文 + 独立存档分区**（v3.9）：847 条界面文案（含 19 款游戏的 HUD、结算、道具说明），
+专名（地点 / 怪物 / 商品 / 事件 / 武器型号）保留英文。存档搬进独立的 **512KB `nvs_data`**
+分区 —— 之前的 20KB nvs 装不下 1080 字节的宠物栏（要 136 个连续条目），
+`nvs_set_blob` 一直静默失败，断电就回档。现在每 180 秒自动存一次，做任何操作也会立即存。
 
 **账号同步（只读）** — WorkBuddy 官方没有给 ESP32 的设备配对 API，但本机已登录账号的
 积分 / 连续天数 / 成长能量有只读通道。`tools/workbuddy_account_sync.py` 复用积分助手技能
@@ -338,7 +343,7 @@ DGINFO                     宠物当前屏幕 / 能否跳转 / 缓存进度
 - 播客只取 RSS 前若干集的第一个 enclosure，不支持分集分页。
 - 播客缓存在后台慢慢存（实测 ~60 KB/s，一集 100 MB 要半小时），存完才能拖进度；
   想"秒拖"得改播放库走 HTTP Range，那是另一个量级的活。
-- 宠物（坨坨）的社交、房间装饰、天气页、AI 日记未实装（前者要服务端，其余要额外素材）。
+- 宠物（团子）的社交、房间装饰、天气页、AI 日记未实装（前者要服务端，其余要额外素材）。
 - 界面文字仅中文 + ASCII（字库是按需生成的子集，FONT24 缺字不报错、直接画空白）。
 - 小智的语音识别效果依赖网络与环境噪声，安静环境下更稳；嘈杂环境需要调 VAD 阈值。
 - 云端功能（百炼 ASR / Qwen、小智）都需要自备 API Key 与网络，仓库里不含任何密钥。

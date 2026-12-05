@@ -31,8 +31,11 @@ static void draw_header(const char *title)
     display_fill_rect(0, 0, DISPLAY_WIDTH, DIVINATION_HEADER_HEIGHT,
                       s_deep);
     display_text(8, 6, title, s_gold, 1);
-    display_text_right(232, 6, i18n_text(I18N_DIVINATION),
-                       DISPLAY_WHITE, 1);
+    // 右上角是馆名；标题本身就是馆名时不再重复一遍（主菜单页两者相同）
+    if (strcmp(title, i18n_text(I18N_DIVINATION)) != 0) {
+        display_text_right(232, 6, i18n_text(I18N_DIVINATION),
+                           DISPLAY_WHITE, 1);
+    }
 }
 
 static uint8_t draw_wrapped_slice(int center_x, int y, const char *text,
@@ -539,7 +542,7 @@ static void draw_hexagram_line_page(const divination_state_t *state,
         value == 6u ? 7u : value == 9u ? 8u : value;
     bool moving = value == 6u || value == 9u;
     draw_hexagram_header(header_title,
-                         APP_COMPACT_INPUT ? "<> OK" : "L/R A");
+                         APP_COMPACT_INPUT ? "<> 确定" : "L/R A");
 
     char text[64];
     if (moving) {
@@ -613,7 +616,7 @@ static void draw_hexagram_reading_page(const divination_state_t *state,
     char selected_title[48];
     format_hexagram_title(selected_title, sizeof(selected_title), side_number);
     draw_hexagram_header(selected_title,
-                         APP_COMPACT_INPUT ? "<> OK" : "L/R A");
+                         APP_COMPACT_INPUT ? "<> 确定" : "L/R A");
     draw_control_button(
         8, 31, 108, 19, i18n_text(I18N_DIVINATION_HEX_PRIMARY),
         !show_changed);
@@ -973,7 +976,7 @@ static void draw_hexagram_page(const divination_state_t *state,
         display_fill_circle(160, 65 + bob, 9, s_gold);
         display_fill_circle(188, 73 - bob, 9, s_gold);
         display_fill_circle(216, 65 + bob, 9, s_gold);
-        display_text_center(188, 67, APP_COMPACT_INPUT ? "OK" : "A",
+        display_text_center(188, 67, APP_COMPACT_INPUT ? "确定" : "A",
                             s_deep, 1);
         char text[40];
         snprintf(text, sizeof(text), "%s %u/%u",

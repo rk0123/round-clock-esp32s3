@@ -55,7 +55,7 @@ battle_ai_action_t battle_ai_advise(const battle_ai_context_t *context)
 const char *battle_ai_action_name(battle_ai_action_t action)
 {
     static const char *const names[BATTLE_AI_ACTION_COUNT] = {
-        "ATTACK", "SKILL", "ITEM", "GUARD", "ESCAPE",
+        "攻击", "技能", "道具", "防御", "逃跑",
     };
     return action < BATTLE_AI_ACTION_COUNT ? names[action] : "ATTACK";
 }

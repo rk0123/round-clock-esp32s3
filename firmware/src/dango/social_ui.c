@@ -967,9 +967,9 @@ static void draw_coop_confirm(const social_ui_model_t *model)
                         DISPLAY_NAVY, 1);
     display_round_rect(42, 130, 66, 42, 5, DISPLAY_GREEN);
     display_round_rect(132, 130, 66, 42, 5, DISPLAY_CORAL);
-    display_text_center(75, 145, APP_COMPACT_INPUT ? "OK YES" : "A OK",
+    display_text_center(75, 145, APP_COMPACT_INPUT ? "确定" : "A OK",
                         DISPLAY_WHITE, 1);
-    display_text_center(165, 145, APP_COMPACT_INPUT ? "HOLD NO" : "B NO",
+    display_text_center(165, 145, APP_COMPACT_INPUT ? "长按否" : "B NO",
                         DISPLAY_WHITE, 1);
     display_text_center(120, 188,
                         i18n_text(breakout ? I18N_SOCIAL_BREAKOUT
@@ -1226,7 +1226,7 @@ static void draw_result(const social_ui_model_t *model)
     draw_header(i18n_text(I18N_SOCIAL), NULL);
     display_fill_circle(120, 90, 34, DISPLAY_MINT);
     display_circle(120, 90, 34, DISPLAY_NAVY);
-    display_text_center(120, 84, "OK", DISPLAY_NAVY, 2);
+    display_text_center(120, 82, "完成", DISPLAY_NAVY, 1);
     display_text_center(120, 143,
                         model->notice != NULL ? model->notice :
                         i18n_text(I18N_SOCIAL_VISIT_DONE),

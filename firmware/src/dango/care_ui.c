@@ -146,9 +146,24 @@ void ui_format_food_effects(pet_food_t food, char *text, size_t size)
         text[0] = '\0';
         return;
     }
-    snprintf(text, size, "H+%u M+%u E+%u HP+%u S+%u",
-             info->hunger, info->happiness, info->energy,
-             info->health, info->strength);
+    snprintf(text, size, "H+%u M+%u E+%u",
+             info->hunger, info->happiness, info->energy);
+}
+
+// v3.9：五项效果在一行里放不下 —— 中文字库里 ASCII 也是 8px 宽 + 1px 间距，
+// "H+470 M+125 E+280 HP+120 S+28" 要 270px，卡片内宽只有 208px，右半边会被裁掉。
+// 拆成两行：主三项一行、HP/S 一行。
+void ui_format_food_effects_extra(pet_food_t food, char *text, size_t size)
+{
+    const pet_food_info_t *info = pet_food_info(food);
+    if (text == NULL || size == 0) {
+        return;
+    }
+    if (info == NULL) {
+        text[0] = '\0';
+        return;
+    }
+    snprintf(text, size, "HP+%u S+%u", info->health, info->strength);
 }
 
 static void draw_heart(int x, int y, uint16_t color)
@@ -288,18 +303,23 @@ void ui_draw_feed(const ui_view_t *view)
 
     const pet_food_info_t *info =
         pet_food_info(selected_food);
-    display_round_rect(8, 157, 224, 48, 6, DISPLAY_WHITE);
+    // v3.9：卡片从 48 高加到 57 —— 16px 中文字模三行装不进 48，
+    // 原来"金币"那一行有 3px 掉在卡片外面，看着就是"文字出框、背景对不上"。
+    // 三行按 16px 行距排在 162 / 178 / 194，卡片 157..213，上下各留 5px。
+    display_round_rect(8, 157, 224, 57, 6, DISPLAY_WHITE);
     snprintf(line, sizeof(line), "%s  %s x%u",
              ui_food_name(selected_food),
              i18n_text(I18N_FOOD_STOCK),
              pet_food_stock(view->food, selected_food));
-    display_text(16, 163, line, DISPLAY_NAVY, 1);
+    display_text(16, 162, line, DISPLAY_NAVY, 1);
     if (info != NULL) {
         ui_format_food_effects(selected_food, line, sizeof(line));
         display_text(16, 178, line, DISPLAY_DARK_GREEN, 1);
+        ui_format_food_effects_extra(selected_food, line, sizeof(line));
+        display_text(16, 194, line, DISPLAY_DARK_GREEN, 1);
         snprintf(line, sizeof(line), "%s %u",
                  i18n_text(I18N_COINS), info->price);
-        display_text(16, 192, line, DISPLAY_ORANGE, 1);
+        display_text_right(228, 194, line, DISPLAY_ORANGE, 1);
     }
     display_text_center(120, 222,
                         i18n_text(APP_COMPACT_INPUT

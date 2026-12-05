@@ -228,7 +228,7 @@ static uint16_t lane_color(int lane)
 static const char *lane_label(int lane)
 {
 #if APP_COMPACT_INPUT
-    static const char *const labels[] = {"<", ">", "OK"};
+    static const char *const labels[] = {"<", ">", "确定"};
 #else
     static const char *const labels[] = {"<", ">", "A", "B"};
 #endif

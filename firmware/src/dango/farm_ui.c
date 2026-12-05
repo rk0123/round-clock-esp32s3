@@ -348,7 +348,7 @@ static void draw_crop_select(const farm_ui_view_t *view)
     format_time((uint32_t)view->ai_target_minutes * 60u,
                 cycle_text, sizeof(cycle_text));
     snprintf(line, sizeof(line), APP_COMPACT_INPUT
-                                     ? "%s %s   OK %s   %s"
+                                     ? "%s %s  确定%s"
                                      : "%s %s   %s   B %s",
              i18n_text(I18N_FARM_AI_CYCLE), cycle_text,
              i18n_text(I18N_FARM_PLANT),
@@ -423,7 +423,7 @@ static void draw_kitchen(const farm_ui_view_t *view)
         draw_text_limited(12, 203, line, DISPLAY_YELLOW, 216);
     }
     snprintf(line, sizeof(line), APP_COMPACT_INPUT
-                                     ? "OK %s x%u   %s"
+                                     ? "确定%sx%u"
                                      : "%s x%u   B %s",
              i18n_text(I18N_FARM_COOK), maximum,
              i18n_text(APP_COMPACT_INPUT
@@ -476,7 +476,7 @@ static void draw_fertilizer(const farm_ui_view_t *view)
                       farm_ui_fertilizer_name((farm_fertilizer_t)selected),
                       DISPLAY_YELLOW, 216);
     if (APP_COMPACT_INPUT) {
-        snprintf(line, sizeof(line), "OK %s",
+        snprintf(line, sizeof(line), "确定 %s",
                  i18n_text(view->farm->fertilizer_stock[selected] == 0
                                ? I18N_FARM_BUY_AND_USE
                                : I18N_USE));
@@ -488,7 +488,7 @@ static void draw_fertilizer(const farm_ui_view_t *view)
     }
     draw_text_limited(12, 181, line, DISPLAY_DARK_GREEN, 216);
     snprintf(line, sizeof(line), "%s %s",
-             APP_COMPACT_INPUT ? "HOLD OK" : "B",
+             APP_COMPACT_INPUT ? "长按确定" : "B",
              i18n_text(I18N_BACK));
     draw_text_limited(12, 203, line, DISPLAY_NAVY, 216);
 }
@@ -571,7 +571,7 @@ static void draw_cook_quantity(const farm_ui_view_t *view)
                                       : I18N_FARM_QUANTITY_HINT),
                         DISPLAY_BLUE, 1);
     snprintf(line, sizeof(line), APP_COMPACT_INPUT
-                                     ? "OK %s   %s"
+                                     ? "确定%s"
                                      : "%s   B %s",
              i18n_text(I18N_FARM_COOK),
              i18n_text(APP_COMPACT_INPUT

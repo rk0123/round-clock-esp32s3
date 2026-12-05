@@ -659,18 +659,50 @@ static void draw_home_motion_effect(const ui_view_t *view, int pet_x,
 
 static void draw_micro_stat(int x, uint16_t value, uint16_t color, int icon_kind)
 {
-    if (icon_kind == 0) {
-        draw_apple(x + 7, 40, color);
-    } else if (icon_kind == 1) {
-        ui_draw_heart(x + 7, 37, color);
-    } else if (icon_kind == 2) {
-        draw_bolt(x + 7, 37, color);
-    } else {
-        draw_bubble(x + 7, 37, color);
+    /* v3.10：原来是"桔子/爱心/闪电/泡泡 + 一根绿条"，图标才 15px、直接压在花墙和
+       窗户上，既看不清也看不出含义（用户：四个状态图标看不清楚，也不清楚表示什么）。
+       中文模式下改成四张和页头同色的深色小卡片：
+         图标 + 两字标签 + 底部 4px 进度条 —— 一眼能看出是饱食/心情/精力/清洁。
+       英文标签在 54px 的格子里排不下（"CLEAN" 就 45px），英文模式保持原样。 */
+    if (i18n_language() != APP_LANGUAGE_ZH) {
+        if (icon_kind == 0) {
+            draw_apple(x + 7, 40, color);
+        } else if (icon_kind == 1) {
+            ui_draw_heart(x + 7, 37, color);
+        } else if (icon_kind == 2) {
+            draw_bolt(x + 7, 37, color);
+        } else {
+            draw_bubble(x + 7, 37, color);
+        }
+        display_round_rect(x + 17, 34, 34, 9, 4, DISPLAY_NAVY);
+        display_fill_rect(x + 19, 36, pet_stat_percent(value) * 30 / 100, 5,
+                          display_stat_color(value, PET_STAT_MAX));
+        return;
     }
-    display_round_rect(x + 17, 34, 34, 9, 4, DISPLAY_NAVY);
-    uint16_t fill_color = display_stat_color(value, PET_STAT_MAX);
-    display_fill_rect(x + 19, 36, pet_stat_percent(value) * 30 / 100, 5, fill_color);
+
+    static const char *const labels[4] = {"饱食", "心情", "精力", "清洁"};
+    if (icon_kind < 0 || icon_kind > 3) icon_kind = 0;
+
+    display_round_rect(x, 30, 54, 26, 6, DISPLAY_NAVY);
+    const int cx = x + 10;
+    if (icon_kind == 0) {
+        draw_apple(cx, 38, color);
+    } else if (icon_kind == 1) {
+        ui_draw_heart(cx, 38, color);
+    } else if (icon_kind == 2) {
+        draw_bolt(cx, 38, color);
+    } else {
+        draw_bubble(cx - 1, 38, color);
+    }
+    display_text(x + 19, 34, labels[icon_kind], DISPLAY_WHITE, 1);
+
+    /* 4px 进度条：深槽 + 状态色填充（绿/黄/红），宽度 46 对应 0..100% */
+    display_fill_rect(x + 4, 49, 46, 4, DISPLAY_RGB565(46, 58, 92));
+    int fill = pet_stat_percent(value) * 46 / 100;
+    if (fill > 0) {
+        display_fill_rect(x + 4, 49, fill, 4,
+                          display_stat_color(value, PET_STAT_MAX));
+    }
 }
 
 const char *ui_short_age(const pet_state_t *pet, char *buffer, size_t size)
@@ -1193,10 +1225,10 @@ void ui_draw_home(const ui_view_t *view)
     draw_home_coins(coin_text, coin_x);
     ui_draw_battery(209, 8, view->battery_percent, view->charging);
 
-    draw_micro_stat(7, view->pet->hunger, DISPLAY_ORANGE, 0);
+    draw_micro_stat(6, view->pet->hunger, DISPLAY_ORANGE, 0);
     draw_micro_stat(64, view->pet->happiness, DISPLAY_PINK, 1);
-    draw_micro_stat(121, view->pet->energy, DISPLAY_YELLOW, 2);
-    draw_micro_stat(178, view->pet->hygiene, DISPLAY_SKY, 3);
+    draw_micro_stat(122, view->pet->energy, DISPLAY_YELLOW, 2);
+    draw_micro_stat(180, view->pet->hygiene, DISPLAY_SKY, 3);
 
     if (working) {
         /* The work scene fills this area; status icons remain below. */

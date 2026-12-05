@@ -50,6 +50,7 @@ esp_err_t storage_delete_pet(void);
 esp_err_t storage_load_pet_roster(pet_roster_t *roster);
 esp_err_t storage_save_pet_roster(const pet_roster_t *roster);
 esp_err_t storage_save_pet_roster_backup(const pet_roster_t *roster);
+esp_err_t storage_load_pet_roster_backup(pet_roster_t *roster);
 esp_err_t storage_delete_pet_roster(void);
 
 esp_err_t storage_load_travel_roster(travel_roster_t *travels);
@@ -107,6 +108,10 @@ esp_err_t storage_save_social(const social_state_t *state);
 esp_err_t storage_delete_social(void);
 esp_err_t storage_load_clock_epoch(uint32_t *epoch);
 esp_err_t storage_save_clock_epoch(uint32_t epoch);
+
+/* 存盘自检（验收用）：打印 dango 命名空间里每个键的类型/长度，
+ * 以及 NVS 分区还剩多少条目。写盘能否成功靠 nvs_get_stats 判断。 */
+void storage_nvs_report(void);
 
 void app_settings_defaults(app_settings_t *settings);
 uint32_t app_checksum(const void *data, size_t length);

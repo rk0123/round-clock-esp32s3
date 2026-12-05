@@ -605,6 +605,15 @@ void app_save_settings(void)
     }
 }
 
+/* 汉化迁移入口：上游 app_settings 零值 = 英文，旧存档会让整机停在英文。
+   本机固件默认中文，启动时调用一次写回；之后用户在设置里切换语言仍照常生效。 */
+void app_set_language_persist(app_language_t language)
+{
+    s_settings.language = (uint8_t)language;
+    i18n_set_language(language);
+    app_save_settings();
+}
+
 void app_save_pet(bool backup)
 {
     if (s_pet_count == 0) {
@@ -2267,6 +2276,8 @@ static void load_or_create_state(uint32_t sleep_elapsed)
     esp_err_t settings_err = storage_load_settings(&s_settings);
     if (settings_err != ESP_OK) {
         ESP_LOGI(TAG, "using default settings");
+        /* 全零默认下 language=APP_LANGUAGE_EN，中文固件必须补上默认语言。 */
+        s_settings.language = (uint8_t)i18n_default_language();
     }
     i18n_set_language((app_language_t)s_settings.language);
     if (storage_load_player_activity(&s_activity) != ESP_OK) {
@@ -2297,6 +2308,18 @@ static void load_or_create_state(uint32_t sleep_elapsed)
      * depend on per-pet ownership data.
      */
     esp_err_t roster_err = storage_load_pet_roster(&g_app.roster);
+    /* 主档读不出来（写一半掉电 / 区块损坏）时退到备份，别直接重建一只新蛋。
+     * 备份由 app_save_pet(true) 在关键节点写，独立键 save_petros_bk。 */
+    if (roster_err != ESP_OK) {
+        if (storage_load_pet_roster_backup(&g_app.roster) == ESP_OK &&
+            g_app.roster.count > 0 &&
+            g_app.roster.count <= PET_ROSTER_MAX) {
+            ESP_LOGW(TAG, "roster main slot unreadable (%s); restored from backup",
+                     esp_err_to_name(roster_err));
+            roster_err = ESP_OK;
+            storage_save_pet_roster(&g_app.roster);   /* 立刻写回主档 */
+        }
+    }
     if (roster_err == ESP_OK) {
         ESP_LOGI(TAG, "loaded pet roster: count=%u active=%u",
                  g_app.roster.count, g_app.roster.active);

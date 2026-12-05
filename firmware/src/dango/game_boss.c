@@ -462,7 +462,7 @@ void world_boss_game_draw(const world_boss_game_t *game, uint32_t now_ms)
         }
     }
 
-    display_text(8, 36, "BOSS", DISPLAY_WHITE, 1);
+    display_text(8, 36, "首领", DISPLAY_WHITE, 1);
     int boss_fill = game->boss_hp * 150 / game->boss_max_hp;
     display_round_rect(44, 36, 152, 10, 4, DISPLAY_NAVY);
     display_fill_rect(47, 39, boss_fill, 4, DISPLAY_CORAL);

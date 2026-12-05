@@ -1870,7 +1870,7 @@ static void draw_weapon_pickup(const survivor_pickup_t *pickup,
         display_line(x, y - 2, x + 5, y + 4, DISPLAY_WHITE);
         display_line(x - 5, y - 1, x, y - 7, DISPLAY_MINT);
         display_line(x, y - 7, x + 5, y - 1, DISPLAY_MINT);
-        display_text_center(x, y + 9, "PUSH", DISPLAY_SKY, 1);
+        display_text_center(x, y + 9, "击退", DISPLAY_SKY, 1);
         return;
     }
     uint16_t color = pickup->weapon == SURVIVOR_WEAPON_SPREAD
@@ -1940,11 +1940,11 @@ static void draw_player(const survivor_game_t *game, uint8_t index,
 {
     const survivor_player_t *player = &game->players[index];
     if (!player->alive) {
-        display_text_center((int)player->x, 186, "DOWN", DISPLAY_CORAL, 1);
+        display_text_center((int)player->x, 186, "倒下", DISPLAY_CORAL, 1);
         return;
     }
     if (player->waiting) {
-        display_text_center((int)player->x, 186, "SLEEP", DISPLAY_SKY, 1);
+        display_text_center((int)player->x, 186, "睡觉", DISPLAY_SKY, 1);
         return;
     }
     uint8_t path = game->player_count > 1
@@ -2066,11 +2066,11 @@ static void draw_boss_warning(const survivor_game_t *game, uint32_t now_ms)
     }
     display_fill_rect(24, 76, 192, 70, DISPLAY_NAVY);
     display_rect(26, 78, 188, 66, color);
-    display_text_center(120, 88, "BOSS WAVE", color, 2);
+    display_text_center(120, 88, "首领出现", color, 2);
     char timer[20];
     unsigned remaining =
         (unsigned)((game->boss_warning_ms + 999.0f) / 1000.0f);
-    snprintf(timer, sizeof(timer), "INCOMING %u", remaining);
+    snprintf(timer, sizeof(timer), "%u 秒后", remaining);
     display_text_center(120, 119, timer, DISPLAY_WHITE, 1);
 }
 
@@ -2266,7 +2266,7 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
     }
     display_fill_rect(0, 0, DISPLAY_WIDTH, 29, DISPLAY_NAVY);
     char line[48];
-    snprintf(line, sizeof(line), "WAVE %u/%u", game->wave,
+    snprintf(line, sizeof(line), "波次 %u/%u", game->wave,
              SURVIVOR_WAVE_COUNT);
     display_text(7, 5, line, DISPLAY_YELLOW, 1);
     snprintf(line, sizeof(line), "%lu", (unsigned long)game->score);
@@ -2375,7 +2375,7 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
         }
     }
     if (breach_count > 0) {
-        snprintf(line, sizeof(line), "BREACH %u", breach_count);
+        snprintf(line, sizeof(line), "失守 %u", breach_count);
         display_text_center(120, 14, line, DISPLAY_CORAL, 1);
     }
     if (game->breach_flash_ms > 0.0f) {
@@ -2395,13 +2395,13 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
     }
     if (local->weapon_level >= SURVIVOR_MAX_WEAPON_LEVEL &&
         local->weapon_max_timer_ms > 0.0f) {
-        snprintf(line, sizeof(line), "MAX %.1fs",
+        snprintf(line, sizeof(line), "上限 %.1fs",
                  local->weapon_max_timer_ms / 1000.0f);
         display_text(91, 224, line, DISPLAY_ORANGE, 1);
     }
     draw_turret_cooldown_dial(game, local);
     if (game->combo > 1) {
-        snprintf(line, sizeof(line), "x%u COMBO",
+        snprintf(line, sizeof(line), "%u 连击",
                  game->combo > 99 ? 99u : game->combo);
         display_text_center(120, 207, line, DISPLAY_ORANGE, 1);
     }
@@ -2423,22 +2423,22 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
             display_rect(40, 84, 160, 53, pulse);
             display_text_center(
                 120, 92,
-                waiting_player->waiting ? "PET ASLEEP" : "PLAYER DOWN",
+                waiting_player->waiting ? "团子睡了" : "你倒下了",
                 waiting_player->waiting ? DISPLAY_SKY : pulse, 2);
             if (waiting_player->waiting) {
 #if APP_COMPACT_INPUT
                 const char *sleep_hint =
                     survivor_game_all_players_waiting(game)
-                        ? "BOTH ASLEEP HOLD OK" : "WAITING TO WAKE";
+                        ? "双双入睡 长按确定" : "等待醒来";
 #else
                 const char *sleep_hint =
                     survivor_game_all_players_waiting(game)
-                        ? "BOTH ASLEEP  B EXIT" : "WAITING TO WAKE";
+                        ? "双双入睡  B 退出" : "等待醒来";
 #endif
                 display_text_center(
                     120, 118, sleep_hint, DISPLAY_WHITE, 1);
             } else {
-                snprintf(line, sizeof(line), "REVIVE %u/%u MEDKITS",
+                snprintf(line, sizeof(line), "急救包 %u/%u",
                          waiting_player->revive_medkits,
                          SURVIVOR_REVIVE_MEDKIT_COST);
                 display_text_center(120, 118, line, DISPLAY_WHITE, 1);
@@ -2449,19 +2449,19 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
                 display_round_rect(45, 56, 150, 27, 6, DISPLAY_NAVY);
                 if (game->upgrade_banner_kind ==
                     SURVIVOR_BANNER_MEDKIT) {
-                    snprintf(line, sizeof(line), "MEDKIT +12 DEF");
+                    snprintf(line, sizeof(line), "急救 防+12");
                 } else if (game->upgrade_banner_kind ==
                            SURVIVOR_BANNER_REVIVE) {
-                    snprintf(line, sizeof(line), "PARTNER REVIVED");
+                    snprintf(line, sizeof(line), "团子复活");
                 } else if (game->upgrade_banner_kind ==
                            SURVIVOR_BANNER_KNOCKBACK) {
-                    snprintf(line, sizeof(line), "KNOCKBACK READY");
+                    snprintf(line, sizeof(line), "击退就绪");
                 } else if (game->upgrade_banner_kind ==
                            SURVIVOR_BANNER_LEVEL_RESET) {
-                    snprintf(line, sizeof(line), "WEAPON RESET L%u",
+                    snprintf(line, sizeof(line), "武器重置 L%u",
                              SURVIVOR_MAX_LEVEL_RESET);
                 } else {
-                    snprintf(line, sizeof(line), "%s POWER UP",
+                    snprintf(line, sizeof(line), "%s 强化",
                              weapon_name(local->weapon));
                 }
                 display_text_center(120, 64, line, DISPLAY_YELLOW, 1);
@@ -2478,12 +2478,12 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
                     uint16_t pulse =
                         (now_ms / 260u) % 2u == 0u
                             ? DISPLAY_CORAL : DISPLAY_ORANGE;
-                    snprintf(line, sizeof(line), "PARTNER DOWN %u/%u",
+                    snprintf(line, sizeof(line), "团子倒下 %u/%u",
                              remote->revive_medkits,
                              SURVIVOR_REVIVE_MEDKIT_COST);
                     display_text_center(120, status_y, line, pulse, 1);
                 } else if (remote->waiting) {
-                    display_text_center(120, status_y, "PARTNER SLEEPING",
+                    display_text_center(120, status_y, "团子睡了",
                                         DISPLAY_SKY, 1);
                 }
             }
@@ -2499,13 +2499,13 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
                         ? DISPLAY_CORAL : DISPLAY_MINT;
                 display_fill_rect(42, 76, 156, 64, DISPLAY_NAVY);
                 display_rect(44, 78, 152, 60, panel_color);
-                display_text_center(120, 88, "NEXT WAVE",
+                display_text_center(120, 88, "下一波",
                                     DISPLAY_YELLOW, 2);
                 if (remaining_seconds > 0) {
-                    snprintf(line, sizeof(line), "IN %u SECONDS",
+                    snprintf(line, sizeof(line), "%u 秒后",
                              (unsigned)remaining_seconds);
                 } else {
-                    snprintf(line, sizeof(line), "ARRIVING");
+                    snprintf(line, sizeof(line), "马上开始");
                 }
                 display_text_center(120, 115, line, DISPLAY_WHITE, 1);
             }
@@ -2516,25 +2516,25 @@ void survivor_game_draw(const survivor_game_t *game, uint32_t now_ms)
         display_rect(22, 62, 196, 108,
                      game->victory ? DISPLAY_GREEN : DISPLAY_CORAL);
         display_text_center(120, 74,
-                            game->victory ? "VICTORY" : "DEFEAT",
+                            game->victory ? "胜利" : "失败",
                             game->victory ? DISPLAY_YELLOW : DISPLAY_CORAL,
                             2);
         display_text_center(120, 101,
-                            game->victory ? "HORDE CLEARED"
-                                          : "DEFENSE BROKEN",
+                            game->victory ? "敌潮肃清"
+                                          : "防线失守",
                             DISPLAY_WHITE, 1);
-        snprintf(line, sizeof(line), "SCORE %lu  KILLS %lu",
+        snprintf(line, sizeof(line), "得分 %lu 击杀 %lu",
                  (unsigned long)game->score,
                  (unsigned long)game->kills);
         display_text_center(120, 120, line, DISPLAY_WHITE, 1);
 #if APP_COMPACT_INPUT
         const char *complete_hint =
-            game->player_count > 1 ? "HOLD OK EXIT" :
-                                     "A RESTART HOLD OK";
+            game->player_count > 1 ? "长按确定退出" :
+                                     "A 重来 长按确定";
 #else
         const char *complete_hint =
-            game->player_count > 1 ? "B / MENU EXIT" :
-                                     "A RESTART  B EXIT";
+            game->player_count > 1 ? "B / 菜单退出" :
+                                     "A 重来  B 退出";
 #endif
         display_text_center(120, 140, complete_hint, DISPLAY_MINT, 1);
     }

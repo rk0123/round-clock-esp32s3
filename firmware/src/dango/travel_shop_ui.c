@@ -42,12 +42,14 @@ void ui_draw_travel_shop(const ui_view_t *view)
                  DISPLAY_YELLOW, 1);
 
     char line[48];
-    snprintf(line, sizeof(line), "%s %u   %s %u",
+    // v3.9：货币原来单独占一行（y=18，16px 字模压出 28 高的标题栏）。
+    // 中文比英文窄不了多少，干脆并到标题行右侧，标题栏里干净、列表也不用让行。
+    snprintf(line, sizeof(line), "%s %u %s %u",
              i18n_text(I18N_STAMP_CURRENCY),
              view->travel->memory_stamps,
              i18n_text(I18N_BADGE_CURRENCY),
              view->travel->travel_badges);
-    display_text_center(120, 18, line, DISPLAY_MINT, 1);
+    display_text_right(231, 3, line, DISPLAY_MINT, 1);
 
     uint8_t selected = view->travel_shop_index < TRAVEL_SHOP_ITEM_COUNT
                            ? view->travel_shop_index : 0;

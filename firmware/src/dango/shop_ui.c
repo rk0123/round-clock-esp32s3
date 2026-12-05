@@ -327,33 +327,37 @@ void ui_draw_shop(const ui_view_t *view)
         selected_decor_owned ? I18N_USE :
         bedding_item ? I18N_DESC_BLANKET :
         floor_item ? I18N_DESC_FLOOR_DECOR : I18N_DESC_WALL_DECOR;
-    display_round_rect(10, 164, 220, 46, 6, DISPLAY_CREAM);
+    // v3.9：卡片加高 46 → 52，效果拆成两行 —— 三行 16px 中文才装得下，
+    // 原来第三行压在卡片下边上（中文字模比上游 ASCII 高 4~6px）。
+    display_round_rect(10, 164, 220, 54, 6, DISPLAY_CREAM);
     if (food_item) {
         const pet_food_info_t *info = pet_food_info(selected_food);
         ui_format_food_effects(selected_food, line, sizeof(line));
-        display_text_center(120, 171, line, DISPLAY_DARK_GREEN, 1);
-        snprintf(line, sizeof(line), "%s +%u  %s x%u",
+        display_text_center(120, 167, line, DISPLAY_DARK_GREEN, 1);
+        ui_format_food_effects_extra(selected_food, line, sizeof(line));
+        display_text_center(120, 184, line, DISPLAY_DARK_GREEN, 1);
+        snprintf(line, sizeof(line), "%s %u  %s %u",
                  i18n_text(I18N_FOOD_STOCK),
                  pet_food_stock(view->food, selected_food),
                  i18n_text(I18N_COINS),
                  info != NULL ? info->price : 0);
-        display_text_center(120, 188, line, DISPLAY_NAVY, 1);
+        display_text_center(120, 201, line, DISPLAY_NAVY, 1);
     } else if (bedding_item || floor_item || wall_item) {
-        display_text_center(120, 174,
+        display_text_center(120, 172,
                             ui_shop_item_name(selected_item),
                             DISPLAY_PURPLE, 1);
-        display_text_center(120, 191,
+        display_text_center(120, 190,
                             i18n_text(selected_decor_state),
                             DISPLAY_NAVY, 1);
     } else {
-        display_text_center(120, 174,
+        display_text_center(120, 172,
                             ui_shop_item_description(selected_item),
                             DISPLAY_NAVY, 1);
-        display_text_center(120, 191,
+        display_text_center(120, 190,
                             i18n_text(I18N_BUY), DISPLAY_PURPLE, 1);
     }
     display_text_center(
-        120, 215,
+        120, 221,
         i18n_text(APP_COMPACT_INPUT
                       ? (view->shop_focus_items
                              ? I18N_SHOP_COMPACT_ITEM_HINT

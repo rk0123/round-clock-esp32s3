@@ -458,6 +458,10 @@ static volatile int  gRingSeekTo   = -1;      // 抬手后待执行的千分比
 #define RING_HIT0  148.0f                     // 环带内半径
 #define RING_HIT1  190.0f                     // 环带外半径（手指按不精确，留宽一点）
 #define RING_SPAN  300.0f                     // 环的有效角度
+// v3.9：环带落点先观察这么多像素，再判断"绕着环拖"还是"横着划走"。
+// 圆屏最外 32px 全是环带，从底部上滑=几乎必然落在环上，以前直接进拖动模式，
+// 手势被吃掉 → 播客页往上滑没反应、退不回去。
+#define RING_GRAB_PX 30
 
 static bool ringHit(int x, int y) {
   const float dx = x - 180.0f, dy = y - 180.0f;
@@ -3771,6 +3775,9 @@ static void render() {
 
 // ================================================================ 串口调试命令
 // PAGE <0..4> 强制切页；SHOT 把 360x360 RGB565 帧缓冲原样回传，PC 端可转 PNG 验收
+static uint8_t gPutBuf[4096];
+static size_t  gPutLen = 0;
+extern "C" esp_err_t storage_debug_put(const char *, const void *, size_t);
 bool cfgExtra(const String &raw) {
   String up = raw; up.toUpperCase();
   // WorkBuddy 桥接器下发的逐行 JSON 快照（心跳 / turn / cmd），交给宠物状态机
@@ -4122,6 +4129,38 @@ bool cfgExtra(const String &raw) {
     curPage = P_PET;
     render();
     Serial.printf("[APP] upstream pet booted, screen=%d\n", dgUpstreamScreen());
+    return true;
+  }
+  if (up == "NVPROBE") {   // 验收用：整套写盘 + 读回比对 + NVS 余量
+    dgStorageProbe();
+    return true;
+  }
+  if (up == "DGZH") {      // 强制切中文并落盘
+    dgUpstreamLanguage(1);
+    return true;
+  }
+  if (up == "DGEN") {      // 切回英文（对照用）
+    dgUpstreamLanguage(0);
+    return true;
+  }
+  if (up == "DGPUTB") {    // 存档抢救：清缓冲
+    gPutLen = 0;
+    Serial.println("[PUT] buffer cleared");
+    return true;
+  }
+  if (up.startsWith("DGPUTD ")) {   // 存档抢救：追加十六进制字节
+    const char *h = raw.c_str() + 7;
+    while (h[0] && h[1] && gPutLen < sizeof(gPutBuf)) {
+      char b[3] = { h[0], h[1], 0 };
+      gPutBuf[gPutLen++] = (uint8_t)strtol(b, nullptr, 16);
+      h += 2;
+    }
+    Serial.printf("[PUT] %u bytes buffered\n", (unsigned)gPutLen);
+    return true;
+  }
+  if (up == "DGPUTE") {    // 存档抢救：写入 save_pet_roster
+    esp_err_t e = storage_debug_put("save_pet_roster", gPutBuf, gPutLen);
+    Serial.printf("[PUT] write %u B -> %s\n", (unsigned)gPutLen, esp_err_to_name(e));
     return true;
   }
   if (up.startsWith("DGPAD")) {   // DGPAD <0..4> [long]  验收用：模拟边角料按键
@@ -4752,6 +4791,8 @@ static void touchTask(void *) {
   bool down = false;
   bool longSent = false;
   int sx = 0, sy = 0, lx = 0, ly = 0;
+  bool rCand = false;                 // 环带落点待定：手指是绕环走，还是划走
+  int  rCx = 0, rCy = 0, rPm0 = -1;
   uint32_t tDown = 0;
   for (;;) {
     // 电量计与触摸共用 Wire；放在同一任务里串行读，避免跨任务 I2C 事务互相打断
@@ -4772,11 +4813,35 @@ static void touchTask(void *) {
     if (pts > 0) {
       if (!down) {
         down = true; longSent = false; sx = rx; sy = ry; tDown = now;
-        // v3.1：落点在进度环带上且当前曲目可跳 -> 进入拖动模式。
-        // 拖环期间不再产生 TAP/SWIPE，否则松手会被当成"翻页"。
-        if (gRingArmed && ringHit(rx, ry)) {
+        // v3.1：落点在进度环带上且当前曲目可跳 -> 进拖动模式。
+        // v3.9：**不再一点就进**。圆屏最外 32px 全是环带，"从底部上滑返回"必然落
+        // 在环上；以前立刻判成拖环，整条手势被吃掉，表现就是播客页往上滑毫无反应。
+        // 现在只记候选点，等手指走够 RING_GRAB_PX 再按几何判断意图：
+        //   绕环走（弧长明显 > 径向位移）= 拖进度；否则当作滑动，抬手照常导航。
+        rCand = false; rPm0 = -1;
+        if (gRingArmed && !gRingDragging && ringHit(rx, ry)) {
           const int pm = ringPermille(rx, ry);
-          if (pm >= 0) { gRingDragging = true; gRingDragPm = pm; }
+          if (pm >= 0) { rCand = true; rCx = rx; rCy = ry; rPm0 = pm; }
+        }
+      }
+      if (rCand) {
+        const int cdx = rx - rCx, cdy = ry - rCy;
+        if (cdx * cdx + cdy * cdy >= RING_GRAB_PX * RING_GRAB_PX) {
+          const int pm = ringPermille(rx, ry);
+          const float r0 = sqrtf((float)(rCx - 180) * (rCx - 180) +
+                                 (float)(rCy - 180) * (rCy - 180));
+          const float rNow = sqrtf((float)(rx - 180) * (rx - 180) +
+                                   (float)(ry - 180) * (ry - 180));
+          int dpm = (pm >= 0) ? (pm > rPm0 ? pm - rPm0 : rPm0 - pm) : 1000;
+          if (dpm > 1000) dpm = 1000;
+          const float arc = (float)dpm * (RING_SPAN / 1000.0f) * 0.01745329f * r0;
+          const float dr  = fabsf(rNow - r0);
+          if (arc > dr * 1.25f + 4.0f) {          // 沿弧走 = 拖环
+            gRingDragging = true;
+            gRingDragPm = (pm >= 0) ? pm : rPm0;
+            Serial.printf("[TOUCH] ring grab (%d,%d) arc=%.0f dr=%.0f\n", rCx, rCy, arc, dr);
+          }
+          rCand = false;                          // 判定完成，不再重复
         }
       }
       if (gRingDragging) {
@@ -4802,8 +4867,20 @@ static void touchTask(void *) {
         gRingDragging = false;
         if (gRingDragPm >= 0) gRingSeekTo = gRingDragPm;   // 抬手才真正跳
         gRingDragPm = -1;
+        rCand = false;
         vTaskDelay(pdMS_TO_TICKS(10));
         continue;
+      }
+      // 环带上没拖动、只是轻点：仍然是"点到哪跳到哪"（v3.1 的老行为，没改）
+      if (rCand) {
+        const int pm = ringPermille(lx, ly);
+        const int tdx = lx - sx, tdy = ly - sy;
+        rCand = false;
+        if (pm >= 0 && tdx * tdx + tdy * tdy <= TOUCH_TAP_PX * TOUCH_TAP_PX) {
+          gRingSeekTo = pm; gRingDragPm = -1;
+          vTaskDelay(pdMS_TO_TICKS(10));
+          continue;
+        }
       }
       int dx = lx - sx, dy = ly - sy;
       int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;

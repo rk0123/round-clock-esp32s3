@@ -37,6 +37,13 @@ extern "C" {
 #define DG_OY 60
 #define DG_SW 360
 #define DG_FONT_CELL 16
+// v3.9：上游按 8~10px 的 ASCII 字模排版（19px 行高里文字从 +5 起、卡片只留 48 高），
+// 我们的中文字模是 16px 满格，照抄坐标就会出现"字整体靠下、最后一行压出白卡片"。
+// 全屏统一上移 2px，等于把上游原本的行内垂直居中还原回来：
+//   19px 行 +5 → +3，正好 3..18 落在框内；17px 页签 +3 → +1；
+//   48 高卡片里的第三行也不再越过下边（详见 care_ui.c 的卡片加高）。
+// 只动文字落点，所有容器、图标、背景一个像素没改。
+#define DG_TEXT_DY (-2)
 #define DG_SCALE_DEFAULT 100
 
 // 240 方画布在 360 圆屏上怎么摆：缩放百分比 + 居中。
@@ -113,20 +120,42 @@ void display_present(void) {
   const int ch = (DG_H * sc) / 100;
   const int ox = (DG_SW - cw) / 2;
   const int oy = (DG_SW - ch) / 2;
-  const int xr = ox + cw;
+
+  // ---- 四角小圆角（v3.10）
+  // 主页把画布放大到 264，方形四角顶点到圆心 132√2≈186.7 > 180，本来就被圆玻璃
+  // 斜切掉一两个像素，看上去像"缺角"。这里主动把落屏区域收成圆角矩形，圆角外侧
+  // 填机身色 —— 四个角就变成干净的圆弧，和圆屏过渡。
+  // 半径下限：(132-R)·√2 + R ≤ 180  →  R ≥ 16.1；取 18 保证整段圆角弧都落在窗内。
+  // 方框模式（sc==100，240 见方在 60..300）四角本来完整落在圆内，且外圈有电视框线，
+  // 不收圆角，保持直角。
+  const bool round = (sc > 100);
+  const int CR = 18;
 
   for (int y = 0; y < DG_SW; y++) {
     uint16_t *dst = FB + (size_t)y * DG_SW;
     const int l = sRowL[y], r = sRowR[y];
-    const int sy = ((y - oy) * 100) / sc;
+    // C 的整数除法向零截断：y<oy 时 (y-oy)*100/sc 会算成 0，把画布第 0 行
+    // 重复画到画布上方一条（y=47 整行），圆角就在这里被一条横线截断。显式排除。
+    int sy = (y < oy) ? -1 : ((y - oy) * 100) / sc;
+    if (sy >= DG_H) sy = DG_H;
+    int inset = 0;
+    if (round) {
+      int d = y - oy, db = (oy + ch - 1) - y;      // 距上边 / 下边
+      int m = d < db ? d : db;
+      if (m < CR && m >= 0) {
+        const int t = CR - m;
+        inset = CR - (int)sqrtf((float)(CR * CR - t * t));
+      }
+    }
+    const int xl = ox + inset, xrr = ox + cw - inset;
     if (sy < 0 || sy >= DG_H) {                 // 这一行整个在画布之外
       for (int x = 0; x < DG_SW; x++) dst[x] = (x < l || x > r) ? 0 : DG_BODY;
       continue;
     }
     const uint16_t *src = sCanvas + (size_t)sy * DG_W;
     for (int x = 0; x < DG_SW; x++) {
-      if (x < l || x > r)     { dst[x] = 0; continue; }        // 圆外
-      if (x < ox || x >= xr)  { dst[x] = DG_BODY; continue; }  // 画布外那条
+      if (x < l || x > r)      { dst[x] = 0; continue; }       // 圆外
+      if (x < xl || x >= xrr)  { dst[x] = DG_BODY; continue; } // 画布外 / 圆角外
       dst[x] = src[sMapX[x]];
     }
   }
@@ -308,6 +337,7 @@ static int glyph_render_width(const pixel_glyph16_t *glyph, uint8_t scale) {
 
 void display_text(int x, int y, const char *text, uint16_t color, uint8_t scale) {
   if (!text || scale == 0 || !canvas_ensure()) return;
+  y += DG_TEXT_DY;                       // 全局垂直校正，见 DG_TEXT_DY 的注释
   const char *cursor = text;
   int cursor_x = x;
   const int cell_height = DG_FONT_CELL * scale;

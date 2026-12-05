@@ -66,7 +66,12 @@ void ui_draw_career(const ui_view_t *view)
     display_clear(DISPLAY_RGB565(255, 239, 211));
     display_fill_rect(0, 0, DISPLAY_WIDTH, 28, DISPLAY_NAVY);
     display_text(8, 6, i18n_text(I18N_CAREER), DISPLAY_YELLOW, 1);
-    display_text_right(231, 6, ui_career_name(current), DISPLAY_MINT, 1);
+    // v3.9：底部只剩 48px，放不下"说明 + 红字 + 状态 + 提示"四行（16px 中文字模），
+    // 提示挪到标题栏右侧；操作是 UP/DOWN 选、A 确认入职。
+    display_text_right(231, 6,
+                       APP_COMPACT_INPUT ? "确定选择 长按返回"
+                                         : ui_career_name(current),
+                       DISPLAY_MINT, 1);
 
     for (uint8_t i = 0; i < PET_CAREER_COUNT; ++i) {
         int y = 31 + (int)i * 20;
@@ -119,6 +124,9 @@ void ui_draw_career(const ui_view_t *view)
     }
 
     const work_state_t *work = view->work;
+    if (!pet_career_available(view->pet)) {
+        return;     // 红字已经说明"什么时候解锁"，状态行和提示都不必再出现
+    }
     bool career_ready =
         current != PET_CAREER_NONE &&
         pet_career_level(view->pet) >= 5 &&
@@ -128,14 +136,17 @@ void ui_draw_career(const ui_view_t *view)
         format_work_time(work->remaining_seconds, timer, sizeof(timer));
         snprintf(line, sizeof(line), "%s %s",
                  i18n_text(I18N_WORKING), timer);
-        display_text_center(120, 211, line, DISPLAY_CORAL, 1);
+        display_text_center(120, 212, line, DISPLAY_CORAL, 1);
     } else if (work != NULL && work->status == WORK_STATUS_REPORT) {
         snprintf(line, sizeof(line), "%s  %s +%u",
                  i18n_text(I18N_WORK_REPORT), i18n_text(I18N_SALARY),
                  work->last_salary);
-        display_text_center(120, 211, line, DISPLAY_DARK_GREEN, 1);
-    } else if (!career_ready) {
-        display_text_center(120, 211, i18n_text(I18N_WORK_LOCKED),
+        display_text_center(120, 212, line, DISPLAY_DARK_GREEN, 1);
+    } else if (!career_ready && pet_career_available(view->pet)) {
+        // v3.9：职业本身还没解锁时，上一行红字已经说清楚什么时候能玩，
+        // 这条灰字再叠一遍只会和下面那条提示行挤在一起（16px 中文字模，
+        // 192..240 这 48px 里放不下三行）。
+        display_text_center(120, 212, i18n_text(I18N_WORK_LOCKED),
                             DISPLAY_GRAY, 1);
     } else {
         time_t epoch;
@@ -147,15 +158,10 @@ void ui_draw_career(const ui_view_t *view)
         snprintf(line, sizeof(line), "%s  %s", day,
                  i18n_text(work != NULL && work->auto_work
                                ? I18N_WORK_MODE : I18N_IDLE_MODE));
-        display_text_center(120, 211, line,
+        display_text_center(120, 212, line,
                             work != NULL && work->auto_work
                                 ? DISPLAY_DARK_GREEN : DISPLAY_PURPLE, 1);
     }
-    display_text_center(120, 226,
-                        i18n_text(APP_COMPACT_INPUT
-                                      ? I18N_WORK_CENTER_HINT_COMPACT
-                                      : I18N_WORK_CENTER_HINT),
-                        DISPLAY_NAVY, 1);
 }
 
 void ui_draw_work_home(const ui_view_t *view)

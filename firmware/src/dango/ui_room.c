@@ -372,7 +372,7 @@ static void draw_travel_calendar(const ui_view_t *view)
     }
 
     static const char *const weekday[] = {
-        "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT",
+        "周日", "周一", "周二", "周三", "周四", "周五", "周六",
     };
     char year_text[16] = "----";
     char date_text[24] = "--/--";

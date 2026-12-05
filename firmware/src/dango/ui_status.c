@@ -314,14 +314,29 @@ void ui_draw_status(const ui_view_t *view)
         display_round_rect(x, 196, width, 22, 6,
                            selected ? DISPLAY_YELLOW : color);
         if (i == 2) {
-            if (profile->daily_claimed) {
-                snprintf(line, sizeof(line), "D OK");
+            /* v3.10：原来是 "D 0/7"（已领时 "D 完成"）。ASCII 8px 步进下 "D 0/7"
+               宽 44px，塞进 37px 的格子，左右各溢出 3px 压到邻格的管教/日记上，
+               截图里就是一团红字糊在页签上。改成两字名称 + 底部 3px 进度条：
+               名称和其它页签一样宽，进度一眼可读，颜色沿用状态色。 */
+            if (i18n_language() == APP_LANGUAGE_ZH) {
+                display_text_center(x + width / 2, 199, "每日",
+                                    selected ? DISPLAY_NAVY : DISPLAY_WHITE, 1);
             } else {
-                snprintf(line, sizeof(line), "D %u/%u",
-                         daily_done, daily_total);
+                snprintf(line, sizeof(line), "%u/%u", daily_done, daily_total);
+                display_text_center(x + width / 2, 199, line,
+                                    selected ? DISPLAY_NAVY : DISPLAY_WHITE, 1);
             }
-            display_text_center(x + width / 2, 199, line,
-                                selected ? DISPLAY_NAVY : DISPLAY_WHITE, 1);
+            int bar_w = 0;
+            if (daily_total > 0) {
+                bar_w = 29 * (int)daily_done / (int)daily_total;
+            }
+            if (profile->daily_claimed) {
+                bar_w = 29;
+            }
+            if (bar_w > 0) {
+                display_fill_rect(x + 4, 213, bar_w, 3,
+                                  selected ? DISPLAY_NAVY : DISPLAY_WHITE);
+            }
         } else {
             const char *label =
                 i == 0 ? i18n_text(I18N_MEDICINE_SHORT) :
@@ -419,7 +434,8 @@ void ui_draw_clinic(const ui_view_t *view)
     display_sprite(pet->disease_phase == PET_DISEASE_PHASE_HOSPITAL
                        ? &g_sprite_hospital : &g_sprite_clinic,
                    0, 0, 1);
-    display_overlay_blend(DISPLAY_NAVY, 42);
+    display_overlay_blend(DISPLAY_NAVY, 176);   // v3.9：诊所页文字直接压在精灵背景上，
+                                            // 42 的压暗让白字和输液袋/白床撞色，提到 88 才读得清
     display_fill_rect(0, 0, DISPLAY_WIDTH, HEADER_HEIGHT, DISPLAY_NAVY);
     display_text(8, 6, i18n_text(I18N_CLINIC), DISPLAY_YELLOW, 1);
     display_text_right(231, 6,

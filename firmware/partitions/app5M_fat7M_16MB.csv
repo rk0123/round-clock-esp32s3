@@ -1,7 +1,12 @@
-# Name,   Type, SubType, Offset,  Size,    Flags
-nvs,      data, nvs,     0x9000,  0x5000,
-otadata,  data, ota,     0xe000,  0x2000,
-app0,     app,  ota_0,   0x10000, 0x500000,
-app1,     app,  ota_1,   0x510000,0x500000,
-ffat,     data, fat,     0xa10000,0x5E0000,
-coredump, data, coredump,0xFF0000,0x10000,
+# Name,   Type, SubType, Offset,   Size,     Flags
+# nvs 保持 20KB 只放 WiFi 凭据 / 模型 token / cal_data（这些是 IDF 自己的东西）
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x500000,
+app1,     app,  ota_1,   0x510000, 0x500000,
+# 宠物存档专用分区：512KB。原来整套存档挤在 20KB 的 nvs 里，
+# save_pet_roster（1080B = 136 个条目）在碎片化的 5 页里找不到连续空间，
+# nvs_set_blob 直接返回 ESP_ERR_NVS_NOT_ENOUGH_SPACE → 宠物状态写不进 flash。
+nvs_data, data, nvs,     0xa10000, 0x80000,
+ffat,     data, fat,     0xa90000, 0x560000,
+coredump, data, coredump,0xFF0000, 0x10000,

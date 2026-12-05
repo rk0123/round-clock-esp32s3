@@ -452,7 +452,7 @@ void ui_draw_travel(const ui_view_t *view)
     display_fill_rect(0, 0, DISPLAY_WIDTH, HEADER_HEIGHT, DISPLAY_NAVY);
     display_text(8, 6, i18n_text(I18N_TRAVEL), DISPLAY_YELLOW, 1);
 #if APP_COMPACT_INPUT
-    snprintf(line, sizeof(line), "HOLD OK MENU");
+    line[0] = '\0';        // v3.9：黑框里已经有一条"长按确定菜单"，头部不再重复
 #else
     snprintf(line, sizeof(line), "SEL %s",
              i18n_text(I18N_TRAVEL_COLLECTION));
@@ -586,7 +586,7 @@ void ui_draw_travel(const ui_view_t *view)
                  view->travel_report->trips);
         display_text_center(120, 160, line, DISPLAY_YELLOW, 1);
         snprintf(line, sizeof(line), APP_COMPACT_INPUT
-                                         ? "OK %s"
+                                         ? "确定 %s"
                                          : "A %s",
                  i18n_text(I18N_TRAVEL_REPORT_STATS));
         display_text_center(120, 181, line, DISPLAY_WHITE, 1);

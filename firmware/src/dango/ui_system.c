@@ -333,8 +333,8 @@ void ui_draw_system_menu(const ui_view_t *view)
     char version_text[24];
     snprintf(version_text, sizeof(version_text), "%s %s",
              i18n_text(I18N_VERSION), APP_VERSION);
-    display_text(8, 211, version_text, DISPLAY_NAVY, 1);
-    display_text_right(231, 211,
+    display_text(8, 206, version_text, DISPLAY_NAVY, 1);
+    display_text_right(231, 206,
                        i18n_text(view->sd_ready ? I18N_SD_READY :
                                  view->storage_ready ? I18N_FLASH_READY
                                                      : I18N_NO_SD),
@@ -368,9 +368,9 @@ void ui_draw_pets(const ui_view_t *view)
         bool is_selected = has_pet && i == selected;
         bool is_active = has_pet && i == view->active_pet_index;
         if (is_selected) {
-            ui_draw_focus_frame(9, y, 222, 30, view->now_ms);
+            ui_draw_focus_frame(9, y, 222, 34, view->now_ms);
         }
-        display_round_rect(9, y, 222, 30, 6,
+        display_round_rect(9, y, 222, 34, 6,
                            is_selected ? DISPLAY_YELLOW : DISPLAY_WHITE);
         display_fill_circle(25, y + 15, 9,
                             is_active ? DISPLAY_CORAL : DISPLAY_SKY);
@@ -425,7 +425,7 @@ void ui_draw_pets(const ui_view_t *view)
         char line[48];
         snprintf(line, sizeof(line), "%s%s", is_active ? "> " : "",
                  ui_pet_stage_name(pet));
-        display_text(44, y + 3, line, DISPLAY_NAVY, 1);
+        display_text(44, y + 2, line, DISPLAY_NAVY, 1);
         int activity_width = display_text_width(activity, 1) + 10;
         if (activity_width > 76) {
             activity_width = 76;
@@ -441,9 +441,9 @@ void ui_draw_pets(const ui_view_t *view)
             I18N_BALANCED_PATH);
         snprintf(line, sizeof(line), "%s  %s", path,
                  ui_short_age(pet, age, sizeof(age)));
-        display_text(44, y + 18, line, DISPLAY_NAVY, 1);
+        display_text(44, y + 18, line, DISPLAY_NAVY, 1);  // 行高 34：两行 16px 各留 1px，互不叠
     }
-    display_text_center(120, 221,
+    display_text_center(120, 222,
                         i18n_text(APP_COMPACT_INPUT
                                       ? I18N_PET_HINT_COMPACT
                                       : I18N_PET_HINT),
@@ -665,7 +665,7 @@ void ui_draw_armory(const ui_view_t *view)
     char hint[48];
     if (selected_broken) {
 #if APP_COMPACT_INPUT
-        snprintf(hint, sizeof(hint), "OK %s",
+        snprintf(hint, sizeof(hint), "确定 %s",
                  i18n_text(I18N_REPAIR_NEED));
 #else
         snprintf(hint, sizeof(hint), "SEL %s",
@@ -680,12 +680,9 @@ void ui_draw_armory(const ui_view_t *view)
     display_text_center(120, 193,
                         ui_weapon_description(selected_weapon),
                         DISPLAY_WHITE, 1);
-    display_text_center(120, 211, hint, DISPLAY_YELLOW, 1);
-    display_text_center(120, 224,
-                        i18n_text(APP_COMPACT_INPUT
-                                      ? I18N_ARMORY_HINT_COMPACT
-                                      : I18N_ARMORY_HINT),
-                        DISPLAY_WHITE, 1);
+    // v3.9：这里原本是"动作提示 + 通用提示"两行，只隔 13px，16px 中文字模必然叠字。
+    // 通用那句（选择/长按菜单）各页都有，这里只留动作提示，放在卡片下方居中。
+    display_text_center(120, 213, hint, DISPLAY_YELLOW, 1);
 }
 
 static void draw_arcade_icon(int item, int x, int y)

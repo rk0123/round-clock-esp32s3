@@ -304,7 +304,7 @@ bool pet_pk_apply_round(pet_pk_match_t *match,
 const char *pet_pk_action_name(pet_pk_action_t action)
 {
     static const char *const names[PET_PK_ACTION_COUNT] = {
-        "ATTACK", "GUARD", "CHARGE",
+        "攻击", "防御", "蓄力",
     };
     return action < PET_PK_ACTION_COUNT ? names[action] : "";
 }

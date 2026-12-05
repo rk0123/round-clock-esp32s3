@@ -216,6 +216,7 @@ extern app_state_t g_app;
 uint32_t app_now_ms(void);
 void app_show_toast(const char *text, uint32_t duration_ms);
 void app_save_settings(void);
+void app_set_language_persist(app_language_t language);
 void app_save_pet(bool backup);
 void app_save_weapons(void);
 void app_save_activity(void);

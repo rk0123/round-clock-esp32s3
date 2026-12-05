@@ -265,6 +265,7 @@ const char *ui_weapon_description(pet_weapon_t weapon);
 const char *ui_food_name(pet_food_t food);
 const char *ui_travel_region_name(uint8_t destination);
 void ui_format_food_effects(pet_food_t food, char *text, size_t size);
+void ui_format_food_effects_extra(pet_food_t food, char *text, size_t size);
 void ui_draw_food_icon(pet_food_t food, int x, int y);
 void ui_draw_pet_preview(const ui_view_t *view, int x, int baseline);
 void ui_draw_pet_motion(const ui_view_t *view, int x, int baseline,

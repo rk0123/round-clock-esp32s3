@@ -41,6 +41,10 @@ void dgUpstreamEvent(int key, int type, int source, uint32_t held_ms);
 void dgUpstreamSetScreen(int screen);
 /* 当前上游屏幕 ID（0 = 主页） */
 int  dgUpstreamScreen(void);
+/* 存盘自检（验收用）：整套写盘 + 读回比对 + 打印 NVS 余量 */
+void dgStorageProbe(void);
+/* 强制切语言并落盘（zh=1 中文 / 0 英文） */
+void dgUpstreamLanguage(int zh);
 
 #ifdef __cplusplus
 }

@@ -207,6 +207,8 @@ static void dgPadCol(int x0, int x1, int y0, int y1, uint16_t col, uint8_t alpha
 //   全屏（主页）  —— 画面铺满圆，键只能骑在画面最外圈，靠低透明度让位；
 //   方框（其它页）—— 画面 240x240 居中，四周那圈边角料整片是键，实色、不透明。
 static void dgTvPad() {
+  // 按键高亮到期就落回去（dgPadKey 只负责点亮，熄灭在这里做，避免多一个定时器）
+  if (dgPadDown >= 0 && (int32_t)(millis() - dgPadFlash) >= 0) dgPadDown = -1;
   // 四色四义：暂停=青绿 左右=蓝灰 退出=砖红 确定=暖橙
   const uint16_t kPause = COL(52, 146, 132);
   const uint16_t kLR    = COL(104, 116, 142);
@@ -273,25 +275,32 @@ static void dgPaintChrome() {
 }
 
 // 命中：两套布局各按各的分区。落在键面之外一律 -1（交给"点画面 = 确认"）。
+//
+// v3.9：**键面不动，命中区放大**（用户："扩大触摸识别区域，可以适当超出按键范围，
+// 界面不变"）。做法不是"把矩形往外推"，而是把整圈边角料**按方位整片分给五颗键**：
+//   上带 = 暂停 / 退出（以 x=180 分左右）      下带 = 确定
+//   左带 = 左键                                右带 = 右键
+// 这样圆环里没有"既不按键面、也不属任何键"的死角 —— 以前点四角那片空白会被当成
+// 画面内的 A（确认），手感上就是"按偏了反而多按了一下"。
+//
+// 每条带都只从画面里多借 6~12px（画面本身仍有 264/240 见方），
+// 换来的是侧键从 30x148 变成 ~60x246、底键从 124x32 变成整条下弧。
 static int dgTvPadHit(int x, int y) {
   int dx = x - 180, dy = y - 180;
-  if (dx * dx + dy * dy > 176 * 176) return -1;      // 圆玻璃之外本来就摸不到
+  if (dx * dx + dy * dy > 179 * 179) return -1;      // 圆玻璃之外本来就摸不到
   if (dgBoxMode) {
-    if (y <= DG_BOX_T_Y1)        return (x < 180) ? DG_PAD_START : DG_PAD_QUIT;
-    if (y >= DG_BOX_B_Y0)        return DG_PAD_OK;
-    if (x <= DG_BOX_S_X1)        return DG_PAD_LEFT;
-    if (x >= 360 - DG_BOX_S_X1)  return DG_PAD_RIGHT;
+    // 方框：画面 60..300，四周整片是键；四边各往画面里借 4~8px
+    if (y <= 60)                 return (x < 180) ? DG_PAD_START : DG_PAD_QUIT;
+    if (y >= 296)                return DG_PAD_OK;
+    if (x <= 62)                 return DG_PAD_LEFT;
+    if (x >= 360 - 62)           return DG_PAD_RIGHT;
     return -1;
   }
-  if (y <= DG_PAD_TY1) {
-    if (y < DG_PAD_TY0 - 12) return -1;                   // 弧顶那段死区
-    if (x >= DG_PAD_TLX0 - 12 && x < 180) return DG_PAD_START;   // 以中线分左右，
-    if (x > 180 && x <= DG_PAD_TRX1 + 12) return DG_PAD_QUIT;    // 两块不会重叠
-    return -1;
-  }
-  if (y >= DG_PAD_OKY0)      return DG_PAD_OK;
-  if (x <= DG_PAD_SX1)       return DG_PAD_LEFT;
-  if (x >= 360 - DG_PAD_SX1) return DG_PAD_RIGHT;
+  // 全屏主页：画布 48..312，键面全在画布外；上/下带各借 6~10px，左右各借 14px
+  if (y <= 54)                   return (x < 180) ? DG_PAD_START : DG_PAD_QUIT;
+  if (y >= 302)                  return DG_PAD_OK;
+  if (x <= 60)                   return DG_PAD_LEFT;
+  if (x >= 360 - 60)             return DG_PAD_RIGHT;
   return -1;
 }
 
@@ -307,7 +316,11 @@ static void dgPadKey(int pad, bool longPress) {
   }
   dgUpstreamEvent(key, longPress ? DG_EV_LONG : DG_EV_PRESS, src,
                   longPress ? 700u : 0u);
-  dgPadFlash = millis() + 250;
+  // 命中区已经比键面大，按在空白边角上也会生效 —— 给 140ms 的高亮回执，
+  // 让人一眼看出"这一下算在哪个键上"，否则会以为屏幕乱跳。
+  dgPadDown  = (int8_t)pad;
+  dgPadFlash = millis() + 140;
+  Serial.printf("[PAD] %d %s\n", pad, longPress ? "long" : "tap");
   dgInputPulse((int)key, 180);        // 走位/拨板类游戏读的是"按住"
   dgPaintChrome();                    // 事件内部已经重画过整屏，按键要补回来
 }

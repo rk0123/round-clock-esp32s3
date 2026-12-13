@@ -361,7 +361,7 @@ struct TodoSnapshot {
 // 现在每条独立成键（≤110 字节，只需 4~5 个连续 entry），碎片化也不会整份写不进去。
 static bool todoSave() {
   Preferences prefs;
-  if (!prefs.begin("rcfg", false)) { Serial.println("[TODO] nvs open failed"); return false; }
+  if (!cfgOpen(prefs, false)) { Serial.println("[TODO] nvs open failed"); return false; }
   char key[12];
   bool ok = true;
   for (int i = 0; i < gTodoN; i++) {
@@ -372,7 +372,7 @@ static bool todoSave() {
     if (prefs.getString(key, "\x01") == v) continue;
     if (prefs.putString(key, v) == 0) { ok = false; break; }
   }
-  if (ok) prefs.putInt("todo.n", gTodoN);
+  if (ok) ok = prefs.putInt("todo.n", gTodoN) == sizeof(int32_t);
   if (ok) {
     // 清掉多余的旧条目键，别让上个版本的残留把条数撑大
     for (int i = gTodoN; i < TODO_MAX; i++) {
@@ -390,7 +390,7 @@ static void todoLoad() {
   bool migrated = false;
   {
     Preferences prefs;
-    if (prefs.begin("rcfg", true) && prefs.isKey("todo.v1")) {
+    if (cfgOpen(prefs, true) && !prefs.isKey("todo.n") && prefs.isKey("todo.v1")) {
       // 老版本留下来的一整份快照：读出来之后立刻按新格式重存一份
       TodoSnapshot *snapshot = (TodoSnapshot *)ps_malloc(sizeof(TodoSnapshot));
       if (snapshot) {

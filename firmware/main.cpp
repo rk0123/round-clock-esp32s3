@@ -266,13 +266,13 @@ static void battSocFuse(uint32_t now, int mv, int ma, uint16_t op) {
   if (millis() - gVsocSaveMs > 300000UL || gVsocSaveMs == 0) {
     gVsocSaveMs = millis();
     Preferences p;
-    if (p.begin("rcfg", false)) { p.putInt("batsoc", gBat.socShow); p.end(); }
+    if (cfgOpen(p, false)) { p.putInt("batsoc", gBat.socShow); p.end(); }
   }
 }
 // 开机恢复：容量与上次估算值。老固件没这两个键时按 500mAh / 无缓存处理。
 static void battSocRestore() {
   Preferences p;
-  if (!p.begin("rcfg", true)) return;
+  if (!cfgOpen(p, true)) return;
   int cap = p.getInt("batmah", 500);
   int v   = p.getInt("batsoc", -1);
   p.end();
@@ -1206,7 +1206,7 @@ static void fetchWeather() {
   String token;
   {
     Preferences prefs;
-    if (prefs.begin("rcfg", true)) token = prefs.getString("token", CAIYUN_TOKEN);
+    if (cfgOpen(prefs, true)) token = prefs.getString("token", CAIYUN_TOKEN);
   }
   if (token.length()) ok = fetchCaiyun(token);
   if (!ok) ok = fetchOpenMeteo();
@@ -1290,7 +1290,7 @@ static char     gWifiFbFrom[34] = "";   // 换网前的主 SSID（日志用）
 
 static bool wifiBookFind(const String &ssid, String &pass);        // 定义在"Wi-Fi 密码簿"一节
 static void wifiBookPut(const String &ssid, const String &pass);   // 同上
-static uint8_t wifiBookCount(void);                                // 同上
+static bool wifiHasAlternative(void);                                // 同上
 static uint8_t wifiCollectCandidates(void);                        // 同上
 
 static uint32_t wifiRetryGap() {
@@ -1316,88 +1316,14 @@ static bool wifiBadReason() {
          gWifiLastReason == WIFI_REASON_ASSOC_FAIL;
 }
 
-// 换网用的重连。教训（都试过了）：
-//   ① disconnect(true) 关射频后再 mode(WIFI_STA) 是空操作，STA 不重启，状态卡死；
-//   ② mode(WIFI_OFF) → mode(WIFI_STA) 会让 netif 重建，随后 begin 内部 config() 失败；
-//   ③ 直接调 esp_wifi_set_config/connect，netif 没挂好，connect 全失败。
-// 结论：什么都别预先做，直接 begin —— set_config 会覆盖旧配置并重新关联，
-// 这正是"用户在屏上点一个新网络"走的路径。
-static bool wifiHardConnect(const char *ssid, const char *pass) {
-  wifi_config_t conf = {};
-  strncpy((char *)conf.sta.ssid, ssid, sizeof(conf.sta.ssid) - 1);
-  if (pass && *pass) {
-    strncpy((char *)conf.sta.password, pass, sizeof(conf.sta.password) - 1);
-    conf.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
-  } else {
-    conf.sta.threshold.authmode = WIFI_AUTH_OPEN;
-  }
-  esp_err_t e1 = esp_wifi_set_config(WIFI_IF_STA, &conf);
-  esp_err_t e2 = ESP_FAIL;
-  for (int i = 0; i < 5; i++) {          // ESP_ERR_WIFI_STATE：驱动还在退出上一次 connecting
-    e2 = esp_wifi_connect();
-    if (e2 == ESP_OK) break;
-    delay(150);
-  }
-  Serial.printf("[NET] '%s' passLen=%d status=%d set_config=%s connect=%s\n",
-                ssid, pass ? (int)strlen(pass) : 0, (int)WiFi.status(),
-                esp_err_to_name(e1), esp_err_to_name(e2));
-  return e1 == ESP_OK && e2 == ESP_OK;
-}
+#include "wifi_scan.h"
 
 // 自动连接状态机。返回 true = 正在扫描/尝试候选，普通重连要让出射频。
 // 阶段：0 空闲 → 1 断开等驱动停下 → 2 扫描 → 3 逐个尝试。
 // 阶段 1 是必须的：STA 还在 connecting 时 scanNetworks() 一律返回 -2，
 // 而 disconnect() 是异步的，紧接着扫必然失败（实测第一次就是这么挂的）。
 static bool wifiFallbackTick(uint32_t now, bool connected) {
-  // ── 阶段 1：断开 STA，等它真的回到 IDLE
-  if (gFbStage == 1) {
-    if (WiFi.status() != WL_IDLE_STATUS && now - gFbT < 1500) return true;
-    int r = WiFi.scanNetworks(true, false);      // 异步，别卡主循环
-    if (r == WIFI_SCAN_FAILED) {
-      gFbScanTry++;
-      if (gFbScanTry >= NET_FB_SCAN_TRIES) {
-        Serial.println("[NET] 扫描一直失败，放弃本次自动连接");
-        gFbStage = 0; gWifiFallbackAt = now;
-        WiFi.setAutoReconnect(true);
-        return false;
-      }
-      Serial.printf("[NET] 扫描失败，重试 %u/%u\n", gFbScanTry, NET_FB_SCAN_TRIES);
-      WiFi.disconnect(false, false);
-      gFbT = now;                                 // 留在阶段 1，下一轮再来
-      return true;
-    }
-    gFbStage = 2; gFbT = now;
-    Serial.println("[NET] 已发起扫描（STA 已停下）");
-    return true;
-  }
-
-  // ── 阶段 2：等扫描结果
-  if (gFbStage == 2) {
-    int n = WiFi.scanComplete();
-    if (n < 0 && now - gFbT < 10000) return true;         // -1 进行中，最多等 10 秒
-    if (n == WIFI_SCAN_FAILED) {
-      WiFi.scanDelete();
-      gFbScanTry++;
-      Serial.printf("[NET] 扫描没结果（%u/%u），重来\n", gFbScanTry, NET_FB_SCAN_TRIES);
-      gFbStage = 1; gFbT = now; gFbScanTry = 0;
-      WiFi.disconnect(false, false);
-      return true;
-    }
-    gFbN = wifiCollectCandidates();
-    WiFi.scanDelete();
-    Serial.printf("[NET] 扫描到 %d 个 AP，密码簿里扫得到 %u 个\n", n, (unsigned)gFbN);
-    gFbScanTry = 0;
-    if (!gFbN) {
-      gFbStage = 0;
-      gWifiFallbackAt = now;
-      WiFi.setAutoReconnect(true);
-      Serial.println("[NET] 没有可用的已保存网络（5 分钟后再试）");
-      return false;
-    }
-    gFbIdx = 0; gFbT = now; gFbStage = 3; gFbBegun = false;
-    return true;                        // 交给阶段 3，begin 会覆盖旧配置
-
-  }
+  if (gFbStage == 1 || gFbStage == 2) return wifiScanTick(now);
 
   // ── 阶段 3：逐个尝试
   if (gFbStage == 3) {
@@ -1513,7 +1439,7 @@ static void netPollConnection() {
   if (!gWifiBadSince) gWifiBadSince = now;
   {
     if (now - gWifiBadSince >= NET_FALLBACK_AFTER_MS &&
-        wifiBookCount() > 1 &&     // 只有主网络一个就不必扫了，扫了也没得换
+        wifiHasAlternative() &&
         (gWifiFallbackAt == 0 || now - gWifiFallbackAt >= NET_FALLBACK_COOL_MS)) {
       Serial.printf("[NET] '%s' 已 %u 秒连不上（%s），开始找密码簿里的其他网络\n",
                     gCfg.ssid.c_str(), (unsigned)((now - gWifiBadSince) / 1000),
@@ -2712,16 +2638,16 @@ static void wifiBookDump() {
   Serial.printf("[WIFI] %d network(s) with remembered password\n", cnt);
 }
 
-static uint8_t wifiBookCount() {
-  uint8_t c = 0; int p = 0;
+static bool wifiHasAlternative() {
+  int p = 0;
   while (p < (int)gWifiBook.length()) {
     int nl = gWifiBook.indexOf('\n', p);
     if (nl < 0) nl = (int)gWifiBook.length();
     int tab = gWifiBook.indexOf('\t', p);
-    if (tab >= 0 && tab < nl) c++;
+    if (tab > p && tab < nl && gWifiBook.substring(p, tab) != gCfg.ssid) return true;
     p = nl + 1;
   }
-  return c;
+  return false;
 }
 
 // 按密码簿顺序（最近用过的在前）挑出"当前扫得到"的网络，最多 NET_FB_MAX_CAND 个。
@@ -2739,7 +2665,6 @@ static uint8_t wifiCollectCandidates(void) {
     int tab = line.indexOf('\t');
     if (tab > 0) {
       String ssid = line.substring(0, tab);
-      ssid.trim();
       if (ssid.length() && ssid != gCfg.ssid) {
         int best = -128;
         for (int i = 0; i < n; i++) {
@@ -4606,7 +4531,7 @@ bool cfgExtra(const String &raw) {
     if (v < 100 || v > 5000) { Serial.println("[BAT] capacity out of range (100..5000 mAh)"); return true; }
     gBatMah = v;
     Preferences p;
-    if (p.begin("rcfg", false)) { p.putInt("batmah", v); p.end(); }
+    if (cfgOpen(p, false)) { p.putInt("batmah", v); p.end(); }
     Serial.printf("[BAT] capacity = %d mAh, stored. rate @354mA = %.1f%%/h\n",
                   v, 354000.0f / v);
     return true;
@@ -5446,7 +5371,7 @@ static void pollTouch() {
 void setup() {
   Serial.begin(115200);
   delay(400);
-  Serial.println("\n==== RoundClock ESP32-S3 1.85B ====");
+  Serial.println("\n==== RoundClock v3.12 ESP32-S3 1.85B ====");
   static const char *RR[] = {"UNKNOWN", "POWERON", "EXT", "SW", "PANIC",
                              "INT_WDT", "TASK_WDT", "WDT", "DEEPSLEEP",
                              "BROWNOUT", "SDIO", "USB", "JTAG", "EFUSE",

@@ -513,13 +513,14 @@ static bool tfMakeTestWav(const char *path = "/music/test-tone.wav") {
 // 老版本 putString 不检查返回值，库里 30 条时会静默变成 0 条。
 static void podSave() {
   static const int kLimits[] = {AUD_MAX_TRACKS, 16, 8};
-  Preferences p; p.begin("rcfg", false);
+  Preferences p; cfgOpen(p, false);
   p.putBool("podmg", gPodMerged);      // 合辑标志要一起存，否则重启后标题显示成单档名
   for (int k = 0; k < 3; k++) {
     String blob;
     int cnt = min((int)gPodN, kLimits[k]);
     for (int i = 0; i < cnt; i++) { blob += gPod[i].name; blob += '|'; blob += gPod[i].url; blob += '\n'; }
-    if (p.putString("podlist", blob) > 0) {
+    if (blob.length() ? p.putString("podlist", blob) > 0 :
+        (!p.isKey("podlist") || p.remove("podlist"))) {
       if (cnt < (int)gPodN) Serial.printf("[POD] save truncated %d -> %d (NVS full)\n", (int)gPodN, cnt);
       p.end();
       return;
@@ -529,9 +530,11 @@ static void podSave() {
   Serial.println("[POD] save failed: NVS full, list lives in RAM only");
 }
 static void podLoad() {
-  Preferences p; p.begin("rcfg", true);
+  Preferences p; cfgOpen(p, true);
   String blob = p.getString("podlist", "");
-  gPodMerged = p.getBool("podmg", false);
+  // v3.11 迁移时曾把布尔值写成 I32。
+  gPodMerged = p.getType("podmg") == PT_I32 ? p.getInt("podmg", 0) != 0
+                                             : p.getBool("podmg", false);
   p.end();
   gPodN = 0;
   int pos = 0;

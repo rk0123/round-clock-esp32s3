@@ -4,15 +4,16 @@ From Arduino/libraries, apply with patch -p1 after the roundclock patch.
 
 --- a/ESP32-audioI2S/src/Audio.h
 +++ b/ESP32-audioI2S/src/Audio.h
-@@ -383,6 +383,7 @@
+@@ -383,6 +383,8 @@
      bool setFilePos(uint32_t pos);
      bool setTimeOffset(int sec);
      bool setPinout(uint8_t BCLK, uint8_t LRC, uint8_t DOUT, int8_t MCLK = I2S_GPIO_UNUSED);
 +    i2s_chan_handle_t getRxHandle() { return m_i2s_rx_handle; }
++    i2s_chan_handle_t getTxHandle() { return m_i2s_tx_handle; }
      bool pauseResume();
      bool isRunning() {return m_f_running;}
      void loop();
-@@ -789,6 +790,7 @@
+@@ -789,6 +791,7 @@
  #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
  
      i2s_chan_handle_t     m_i2s_tx_handle = {};

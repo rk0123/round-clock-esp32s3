@@ -23,7 +23,6 @@ struct RuntimeCfg {
   String token;
 };
 static RuntimeCfg gCfg;
-static Preferences gPrefs;
 static String gCmdBuf;
 
 // 由 main.cpp 实现的扩展命令（PAGE / SHOT），返回 true 表示已处理
@@ -35,128 +34,61 @@ bool cfgExtra(const String &line);
 // 塞满之后 Preferences.putString 直接返回 ESP_ERR_NVS_NOT_ENOUGH_SPACE ——
 // 表现就是"设置改了、重启又变回去"，而且 esp_wifi_set_config 也会因为写不进
 // NVS 而返回错误（Arduino 的 WiFi.begin 一看这个错误就放弃连接，界面只留 OFFILINE）。
-static bool cfgPartReady = false;
-static void cfgPartInit() {
-  if (cfgPartReady) return;
-  nvs_flash_init_partition("nvs_data");   // 重复初始化返回 ESP_ERR_INVALID_STATE，无妨
-  cfgPartReady = true;
+// 每次操作独立持有句柄，避免后台任务和主循环互相关闭 Preferences。
+static const char *cfgPartition = "nvs_data";
+static bool cfgOpen(Preferences &prefs, bool readOnly) {
+  return prefs.begin("rcfg", readOnly, cfgPartition);
 }
-#define CFG_BEGIN() do { cfgPartInit(); gPrefs.begin("rcfg", false, "nvs_data"); } while (0)
 
-static void cfgSet(const char *key, const String &val);      // 定义在下面
-static void cfgSetInt(const char *key, int v);               // 同上
-
-// 首次运行把默认 nvs 里的 rcfg 逐键搬过来（字符串 / 整数 / blob 三类就够用）
-static void cfgMigrateLegacy() {
-  const bool haveNew = gPrefs.isKey("ssid") || gPrefs.isKey("wbook") || gPrefs.isKey("bright");
-  if (haveNew) {
-    // 新分区已经有数据 = 以前迁过。这里只做收尾：把默认 nvs 里那份废弃的 rcfg 清掉。
-    nvs_handle_t h;
-    if (nvs_open("rcfg", NVS_READWRITE, &h) == ESP_OK) {
-      if (nvs_erase_all(h) == ESP_OK) {
-        nvs_commit(h);
-        Serial.println("[CFG] cleared legacy rcfg from default nvs");
-      }
-      nvs_close(h);
-    }
-    return;
-  }
-  nvs_handle_t old;
-  if (nvs_open("rcfg", NVS_READONLY, &old) != ESP_OK) return;
-  int moved = 0;
-  nvs_iterator_t it = NULL;
-  esp_err_t err = nvs_entry_find("nvs", "rcfg", NVS_TYPE_ANY, &it);
-  while (err == ESP_OK) {
-    nvs_entry_info_t info;
-    nvs_entry_info(it, &info);
-    if (info.type == NVS_TYPE_STR) {
-      size_t len = 0;
-      if (nvs_get_str(old, info.key, NULL, &len) == ESP_OK && len > 1) {
-        char *buf = (char *)malloc(len);
-        if (buf) {
-          if (nvs_get_str(old, info.key, buf, &len) == ESP_OK) {
-            cfgSet(info.key, String(buf));
-            moved++;
-          }
-          free(buf);
-        }
-      }
-    } else if (info.type == NVS_TYPE_I32) {
-      int32_t v = 0;
-      if (nvs_get_i32(old, info.key, &v) == ESP_OK) { cfgSetInt(info.key, (int)v); moved++; }
-    } else if (info.type == NVS_TYPE_U8) {
-      uint8_t v = 0;
-      if (nvs_get_u8(old, info.key, &v) == ESP_OK) { cfgSetInt(info.key, (int)v); moved++; }
-    } else if (info.type == NVS_TYPE_BLOB) {
-      size_t len = 0;
-      if (nvs_get_blob(old, info.key, NULL, &len) == ESP_OK && len > 0) {
-        void *buf = malloc(len);
-        if (buf) {
-          if (nvs_get_blob(old, info.key, buf, &len) == ESP_OK) {
-            gPrefs.begin("rcfg", false, "nvs_data");
-            gPrefs.putBytes(info.key, buf, len);
-            gPrefs.end();
-            moved++;
-          }
-          free(buf);
-        }
-      }
-    }
-    err = nvs_entry_next(&it);
-  }
-  nvs_release_iterator(it);
-  nvs_close(old);
-  Serial.printf("[CFG] migrated %d key(s) from default nvs to nvs_data\n", moved);
-  // 搬完就清空旧命名空间：默认 nvs 只有 20KB/630 条目，Wi-Fi 驱动把 AP 配置也存在
-  // 这里（nvs.net80211）。空间不够时 esp_wifi_set_config 直接返回
-  // ESP_ERR_NVS_NOT_ENOUGH_SPACE，Arduino 的 begin() 见错就放弃 —— 症状是开机
-  // 永远连不上、连 disconnect reason 都是 0（根本没有连接事件）。
-  nvs_handle_t h;
-  if (nvs_open("rcfg", NVS_READWRITE, &h) == ESP_OK) {
-    if (nvs_erase_all(h) == ESP_OK) {
-      nvs_commit(h);
-      Serial.println("[CFG] legacy rcfg cleared, free space back to default nvs");
-    }
-    nvs_close(h);
-  }
-}
+#include "config_migration.h"
 
 static void cfgLoad() {
-  CFG_BEGIN();
-  cfgMigrateLegacy();                     // 只在新区为空时动手
-  gCfg.ssid  = gPrefs.getString("ssid",  WIFI_SSID);
-  gCfg.pass  = gPrefs.getString("pass",  WIFI_PASS);
-  gCfg.token = gPrefs.getString("token", CAIYUN_TOKEN);
-  gPrefs.end();
+  Preferences prefs;
+  // 老分区表没有 nvs_data，继续使用默认分区，绝不能把它当成迁移源清空。
+  if (cfgPartition && nvs_flash_init_partition(cfgPartition) == ESP_ERR_NOT_FOUND)
+    cfgPartition = nullptr;
+  if (!cfgOpen(prefs, false)) {
+    Serial.println("[CFG] cannot open rcfg, using defaults");
+  } else if (cfgPartition && !cfgMigrateLegacy(prefs)) {
+    Serial.println("[CFG] migration incomplete, retry on reboot");
+  }
+  gCfg.ssid  = prefs.getString("ssid",  WIFI_SSID);
+  gCfg.pass  = prefs.getString("pass",  WIFI_PASS);
+  gCfg.token = prefs.getString("token", CAIYUN_TOKEN);
+  prefs.end();
   Serial.printf("[CFG] wifi='%s'  caiyun=%s\n",
                 gCfg.ssid.c_str(), gCfg.token.length() ? "SET" : "EMPTY(演示天气)");
 }
 
 static void cfgSet(const char *key, const String &val) {
-  CFG_BEGIN();
-  size_t n = gPrefs.putString(key, val);
-  gPrefs.end();
-  if (n == 0) Serial.printf("[CFG] !! save '%s' failed (NVS full?)\n", key);
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  size_t n = prefs.putString(key, val);
+  prefs.end();
+  if (n != val.length()) Serial.printf("[CFG] !! save '%s' failed (NVS full?)\n", key);
 }
 
 static String cfgGetStr(const char *key, const String &def = "") {
-  CFG_BEGIN();
-  String v = gPrefs.getString(key, def);
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  String v = prefs.getString(key, def);
+  prefs.end();
   return v;
 }
 
 // 整型配置（亮度 / 音量等），设置页里改完立即落盘
 static int cfgGetInt(const char *key, int def) {
-  CFG_BEGIN();
-  int v = gPrefs.getInt(key, def);
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  int v = prefs.getInt(key, def);
+  prefs.end();
   return v;
 }
 static void cfgSetInt(const char *key, int v) {
-  CFG_BEGIN();
-  gPrefs.putInt(key, v);
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  prefs.putInt(key, v);
+  prefs.end();
 }
 
 static void cfgShow() {
@@ -224,7 +156,11 @@ static void cfgHandle(const String &raw) {
     delay(200);
     ESP.restart();
   } else if (up == "CLEAR") {
-    gPrefs.begin("rcfg", false); gPrefs.clear(); gPrefs.end();
+    Preferences prefs;
+    if (!cfgOpen(prefs, false) || (cfgPartition && !cfgClearLegacy()) || !prefs.clear()) {
+      Serial.println("[CFG] clear failed");
+      return;
+    }
     // 内存态也要回落，否则 SHOW 会显示已经清掉的旧值
     gCfg.ssid  = WIFI_SSID;
     gCfg.pass  = WIFI_PASS;

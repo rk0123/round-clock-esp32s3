@@ -89,15 +89,17 @@ static void wordSave() {
 }
 static void wordSrsLoad() {
   memset(gWordSrs, 0, sizeof(gWordSrs));
-  gPrefs.begin("rcfg", true);
-  size_t len = gPrefs.getBytesLength("wd.srs");
-  if (len == sizeof(gWordSrs)) gPrefs.getBytes("wd.srs", gWordSrs, len);
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, true);
+  size_t len = prefs.getBytesLength("wd.srs");
+  if (len == sizeof(gWordSrs)) prefs.getBytes("wd.srs", gWordSrs, len);
+  prefs.end();
 }
 static void wordSrsSave() {
-  gPrefs.begin("rcfg", false);
-  gPrefs.putBytes("wd.srs", gWordSrs, sizeof(gWordSrs));
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  prefs.putBytes("wd.srs", gWordSrs, sizeof(gWordSrs));
+  prefs.end();
 }
 static int wordDueCount() {
   uint32_t now = wordNow();
@@ -162,17 +164,19 @@ static void wordProgressSave() {
     uint16_t q = (uint16_t)wordQueue[i];
     buf[p++] = (uint8_t)q; buf[p++] = (uint8_t)(q >> 8);
   }
-  gPrefs.begin("rcfg", false);
-  gPrefs.putBytes("wd.prog", buf, (size_t)p);
-  gPrefs.end();
+  Preferences prefs;
+  cfgOpen(prefs, false);
+  prefs.putBytes("wd.prog", buf, (size_t)p);
+  prefs.end();
 }
 static bool wordProgressLoad() {
   uint8_t *buf = wordProgMem();
-  gPrefs.begin("rcfg", true);
-  size_t len = gPrefs.getBytesLength("wd.prog");
+  Preferences prefs;
+  cfgOpen(prefs, true);
+  size_t len = prefs.getBytesLength("wd.prog");
   if (len < 13 || len > wordProgCap) len = 0;
-  else gPrefs.getBytes("wd.prog", buf, len);
-  gPrefs.end();
+  else prefs.getBytes("wd.prog", buf, len);
+  prefs.end();
   if (!len) return false;
   auto u16 = [&](int at) -> int { return buf[at] | (buf[at + 1] << 8); };
   int book = buf[0];

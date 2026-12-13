@@ -140,6 +140,8 @@ SPI DMA 描述符池只有 1 个（`MAX_TRANSFER_SIZE=2048`），大块传输第
 刷屏 45~61ms → 27ms。语音识别偏弱是麦克风增益只有 27% 满幅，30 → 36dB。
 说明见 [`docs/release-notes-v3.11.md`](docs/release-notes-v3.11.md)。
 
+**v3.12 候选版** 修复配置迁移、待办等数据重启后丢失、Wi-Fi 扫描重试和音频库编译问题。详见[升级说明和验收清单](docs/release-notes-v3.12.md)。
+
 **账号同步（只读）** — WorkBuddy 官方没有给 ESP32 的设备配对 API，但本机已登录账号的
 积分 / 连续天数 / 成长能量有只读通道。`tools/workbuddy_account_sync.py` 复用积分助手技能
 读取当前账号快照，映射成设备 JSON 推送：屏上信息栏显示真实「积分 / 连续天数 / 能量」，
@@ -195,11 +197,14 @@ app 分区必须 ≥ 4 MB**，旧的 `app3M_fat9M` 装不下。
 **首次配网**：设置页首行 `WIFI` → 选 SSID → 输入密码 → `JOIN`。
 彩云天气 token 可留空（会自动走免密钥的 Open-Meteo / MET Norway）。
 
-**第三方库要打两个补丁**（顺序不能反）：
+构建时使用 ArduinoJson 7.4.2 和 ESP32-audioI2S 3.4.0。将 `firmware/partitions/boards.local.txt` 中的配置合并到 ESP32 Core 3.0.7 根目录的同名文件，将 `app5M_fat7M_16MB.csv` 复制到该 Core 的 `tools/partitions/`。
+
+**音频库要打两个补丁**。从未修改过的 3.4.0 开始，在仓库根目录执行，按实际位置修改 Arduino 库目录。
 
 ```sh
-patch -p1 < firmware/patches/ESP32-audioI2S-3.4.0-roundclock.patch
-patch -p1 < firmware/patches/ESP32-audioI2S-3.4.0-fullduplex.patch
+ARDUINO_LIBRARIES="$HOME/Arduino/libraries"  # 内含 ESP32-audioI2S/src/
+patch -d "$ARDUINO_LIBRARIES" -p1 < firmware/patches/ESP32-audioI2S-3.4.0-roundclock.patch
+patch -d "$ARDUINO_LIBRARIES" -p1 < firmware/patches/ESP32-audioI2S-3.4.0-fullduplex.patch
 ```
 
 第一个修 `zeroI2Sbuff()` 里破坏 GDMA 回收的 preload（不修会播放 0.3 秒后永久静音）；

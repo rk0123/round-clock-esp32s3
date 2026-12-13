@@ -8,6 +8,7 @@
 #include "esp_lcd_st77916.h"
 
 #include "esp_lcd_panel_ops.h"
+#include "esp_heap_caps.h"
 
 #define LCD_OPCODE_WRITE_CMD        (0x02ULL)
 #define LCD_OPCODE_READ_CMD         (0x0BULL)
@@ -449,7 +450,26 @@ static void test_draw_bitmap(esp_lcd_panel_handle_t panel_handle)
 }
 
 esp_lcd_panel_handle_t panel_handle = NULL;
+static esp_lcd_panel_io_handle_t s_io = NULL;
+
+// v3.11：LCD 的 spi 事务是**异步**的（esp_lcd_panel_io_spi 用 queue + 完成回调）。
+// 原来 on_color_trans_done 是 NULL，等于没人消费"这块传完了"这个事件，于是
+// spi_panel_io->num_trans_inflight 只增不减，攒满 trans_queue_depth(10) 之后
+// spi_device_queue_trans 开始整块失败：
+//   E lcd_panel.io.spi: panel_io_spi_tx_color(391): spi transmit (queue) color failed
+// 而 esp_lcd_panel_draw_bitmap() 把面板驱动的返回值丢了，所以函数返回 ESP_OK、
+// 屏幕却整块没刷新 —— 用户看到的就是一条条旧内容的横带（重绘越频繁越明显，
+// 小智页 180ms 一帧最容易被看见）。
+// 现在用二值信号量做严格串行：发出 -> 等这一块真的传完 -> 再发下一块。
+static SemaphoreHandle_t s_lcdDone = NULL;
+static bool IRAM_ATTR lcdColorDoneCb(esp_lcd_panel_io_handle_t, esp_lcd_panel_io_event_data_t *, void *) {
+  BaseType_t hp = pdFALSE;
+  if (s_lcdDone) xSemaphoreGiveFromISR(s_lcdDone, &hp);
+  return hp == pdTRUE;
+}
+
 int QSPI_Init(void){
+  if (!s_lcdDone) s_lcdDone = xSemaphoreCreateBinary();
   static const spi_bus_config_t host_config = {            
     .data0_io_num = ESP_PANEL_LCD_SPI_IO_DATA0,                    
     .data1_io_num = ESP_PANEL_LCD_SPI_IO_DATA1,                   
@@ -476,7 +496,7 @@ int QSPI_Init(void){
     .spi_mode = ESP_PANEL_LCD_SPI_MODE,                      
     .pclk_hz = 5 * 1000 * 1000,       
     .trans_queue_depth = ESP_PANEL_LCD_SPI_TRANS_QUEUE_SZ,            
-    .on_color_trans_done = NULL,                            
+    .on_color_trans_done = lcdColorDoneCb,   // 必须给：否则在途事务无人回收（见上面注释）
     .user_ctx = NULL,                   
     .lcd_cmd_bits = ESP_PANEL_LCD_SPI_CMD_BITS,                 
     .lcd_param_bits = ESP_PANEL_LCD_SPI_PARAM_BITS,                
@@ -494,6 +514,7 @@ int QSPI_Init(void){
     printf("Failed to set LCD communication parameters -- SPI\r\n");
     return 0;
   }
+  s_io = io_handle;      // 仅作"面板已就绪"标志；真正刷屏走 panel_handle（80MHz 那套 io）
   printf("LCD communication parameters are set successfully -- SPI\r\n");
 
   printf("Install LCD driver of st77916\r\n");
@@ -583,7 +604,32 @@ void LCD_addWindow(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yen
     Yend = EXAMPLE_LCD_HEIGHT;
     
   // printf("Xstart = %d    Ystart = %d    Xend = %d    Yend = %d \r\n",Xstart, Ystart, Xend, Yend);
-  esp_lcd_panel_draw_bitmap(panel_handle, Xstart, Ystart, Xend, Yend, color);                     // x_end End index on x-axis (x_end not included)
+  // 同步等这一块真的送完：① 让 inflight 归零，队列永不攒满；② FB 是原地 bswap
+  // 的同一块内存，不等完成下一帧 clear 会把正在 DMA 的数据改掉（画面撕裂）。
+  // 必须 while 清空：上一块的完成中断若来晚一步，会留下多余信号，只 take 一次的话
+  // 这一次就会"秒过"，inflight 又开始一帧攒一个 —— 攒满 10 个就整块传不出去。
+  if (!s_io) return;
+  if (s_lcdDone) while (xSemaphoreTake(s_lcdDone, 0) == pdTRUE) {}
+  esp_err_t _e = esp_lcd_panel_draw_bitmap(panel_handle, Xstart, Ystart, Xend, Yend, color);
+  if (_e != ESP_OK) {
+    static uint32_t _bad = 0;
+    _bad++;
+    if (_bad <= 3 || (_bad % 40) == 0)
+      Serial.printf("[LCD] draw y=%u..%u err=%s total=%u dmafree=%u dmaMax=%u\n",
+                    (unsigned)Ystart, (unsigned)(Yend - 1),
+                    esp_err_to_name(_e), (unsigned)_bad,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA));
+  } else if (s_lcdDone) {
+    if (xSemaphoreTake(s_lcdDone, pdMS_TO_TICKS(400)) != pdTRUE) {
+      static uint32_t _to = 0;
+      _to++;
+      if (_to <= 3 || (_to % 40) == 0)
+        Serial.printf("[LCD] trans timeout y=%u..%u err=%s total=%u\n",
+                      (unsigned)Ystart, (unsigned)(Yend - 1),
+                      esp_err_to_name(_e), (unsigned)_to);
+    }
+  }
 }
 
 

@@ -1337,6 +1337,53 @@ bool input_is_down(input_key_t key) { /* 180ms 内为真 */ }
 - 精灵只挑 `dino` 12 帧 + `scene_bg` 10 张（1.19 MB），其余 90+ 张 24MB 素材未编入。
 - 固件 **4 513 141 B（86%）**，静态 RAM 92 728 B（28%），flash 余量约 730 KB。
 
+## v3.11 · Wi-Fi 自己换网 + 横线真因 + 语音增益
+
+三个"看着像坏了"的故障，完整说明见 [`docs/release-notes-v3.11.md`](../docs/release-notes-v3.11.md)。
+（中间未发布的 v3.10 是宠物主页四角圆角 + 状态四格改深色卡片，一并在这版里。）
+
+### Wi-Fi：`esp_wifi_set_config` 返回 NVS 满
+
+默认 `nvs` 只有 20KB / 630 条目，写满之后 `esp_wifi_set_config()` 返回
+`ESP_ERR_NVS_NOT_ENOUGH_SPACE`，**Arduino 的 `WiFi.begin()` 见错就放弃**，
+而且不产生 disconnect 事件、`reason` 一直是 **0** —— 日志里一句线索都没有。
+配置已搬进 512KB 的 `nvs_data`（`cfgMigrateLegacy()` 逐键迁移后清掉旧 `rcfg`）。
+
+再加 `wifiFallbackTick()` 四阶段状态机：主网络连不上 45 秒 →
+停 STA 等 IDLE → 异步扫描 → 按密码簿顺序逐个试（每个 12 秒），
+连上哪个就升为主网络。**阶段 1 不能省**：STA 还在 `connecting` 时
+`scanNetworks()` 一律返回 `-2`。失败原因也落到界面上（`NO AP FOUND` / `BAD PASSWORD`）。
+
+串口 `WIFISET <ssid>|<pass>`，`|` 分隔 —— 手机热点常叫 `Xiaomi 13 Ultra`，含空格。
+
+### 横线：SPI DMA 描述符池只有 1 个
+
+`ESP_PANEL_HOST_SPI_MAX_TRANSFER_SIZE` 同时决定描述符池 = `ceil(值/4092)`，
+原来 2048 → 1 个。一块 45 行要 16 段、每段一个描述符，第 2 段就 `ESP_ERR_NO_MEM`；
+而 `tx_color` 要攒到 `trans_queue_depth`(10) 才回收，**永远攒不满**，
+中途失败那块也不触发 `on_color_trans_done`。`draw_bitmap()` 又吞了返回值 ——
+函数返回 `ESP_OK`、屏幕整块没刷新，看到的就是旧内容横带。
+
+改成整屏一发：`MAX_TRANSFER_SIZE = 360*360*2`（64 个描述符）、队列深度 1、
+回调给二值信号量严格串行。刷屏 45~61ms → **27ms**，`flushScreen()` 加锁并打印慢帧。
+
+**别用 `QSPI_Init()` 里那个 5MHz 的 io 发刷屏数据** —— 那是读 ID/配参数用的，
+发帧必定整屏彩虹条。刷屏只走驱动内部重建的 80MHz `panel_handle`。
+
+### 语音识别：增益只有 27% 满幅
+
+链路是通的，问题是 `[MIC] peak=8805`（满幅 32767 的 27%）。ES7210 从 30dB 提到
+**36dB**（4 处 `micBegin()`），每次录音多打一行 `peak` / `dcAvg`：
+`peak>30000` 是削波、`dcAvg` 明显非 0 是偏置异常。
+
+### 中文正文左对齐 + 标点避头
+
+`drawWrapTextEx(..., align=0)` 左起点对齐（原来每行居中，长句左右参差）；
+断行遇 `，。？！、；：）】》` 允许超宽挤在本行末尾，不另起一行；
+正文起点跟着"你说"的行数走。
+
+固件 **3 404 569 B（64%）**，静态 RAM 103 552 B（31%）。
+
 ## v3.9 · 团子全量中文 + 存档独立分区
 
 v3.8 把宠物换成上游源码后有两个遗留问题：界面全英文、**状态存不住**。

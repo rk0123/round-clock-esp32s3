@@ -943,7 +943,7 @@ static void aiVoiceToggle(AiVoiceMode mode) {
   gAiRecToFile = false;
   gAiRecLimitMs = 20000;
   recStopPlay();
-  if (!micBegin(30, 16000 * 20)) {
+  if (!micBegin(36, 16000 * 20)) {
     micReleaseBuffer();
     gAiResult = "麦克风初始化失败";
     gAiState = AVS_ERROR;

@@ -358,7 +358,7 @@ static void recToggleRecord(uint32_t limitMs) {
   gAiMode = AVM_MEETING;
   gAiRecToFile = true;                                // 停 = 存卡，不自动转写
   gAiRecLimitMs = limitMs;
-  if (!micBegin(30, limitMs * 16U)) {
+  if (!micBegin(36, limitMs * 16U)) {
     micReleaseBuffer();
     showToast("麦克风初始化失败");
     return;

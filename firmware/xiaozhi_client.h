@@ -278,7 +278,7 @@ static bool xzHandshake() {
 // ---------------- 听：本地 VAD 断句 ----------------
 static bool xzListen() {
   const size_t h0 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-  if (!micBegin(30, 0, true)) { xzFail("麦克风不可用"); return false; }
+  if (!micBegin(36, 0, true)) { xzFail("麦克风不可用"); return false; }
   const size_t h1 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
   Serial.printf("[XZ] listen start");
 

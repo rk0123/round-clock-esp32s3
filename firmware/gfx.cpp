@@ -32,11 +32,26 @@ void gfxInit() {
   clear(rgb(0, 0, 0));
 }
 
-// LCD_addWindow 会原地做 16-bit 字节交换，所以每帧必须全屏重绘，
-// 分 8 块（每块 45 行）送屏，避免一次 259KB 的 DMA 传输。
+// LCD_addWindow 会原地做 16-bit 字节交换，所以每帧必须全屏重绘，分 36 块（每块 10 行）送屏。
+// 10 行 = 7200 B = 2 个 DMA 描述符，正好一个完整 spi 事务（不分段）；描述符池按
+// ESP_PANEL_HOST_SPI_MAX_TRANSFER_SIZE 分配了 4 个，一次只用 2 个，永远有富余。
+// 一次画更大块会分段，分段数×1 个描述符 > 池 → ESP_ERR_NO_MEM，整块刷不出去 → 横带。
+// 刷屏是多任务共享的（主循环 render、云同步落盘后重绘），加一把锁串行化。
+static SemaphoreHandle_t s_flushMutex = nullptr;
 void flushScreen() {
-  for (int y = 0; y < SCREEN_H; y += 45) {
-    LCD_addWindow(0, y, SCREEN_W - 1, y + 44, FB + y * SCREEN_W);
+  if (!s_flushMutex) s_flushMutex = xSemaphoreCreateMutex();
+  if (s_flushMutex && xSemaphoreTake(s_flushMutex, pdMS_TO_TICKS(800)) != pdTRUE) return;
+  const uint32_t t0 = millis();
+  // 整屏一发：一块 = 360×360×2 = 259200B，64 个 DMA 描述符，队列深度 1。
+  // 原来分 36 块（每块 10 行）时每块固定开销 ~1ms，一帧 45~61ms，把主循环拖得很重，
+  // 录音/语音识别期间尤其明显。现在 1 次 CASET/RASET + 1 个事务，约 27ms。
+  LCD_addWindow(0, 0, SCREEN_W - 1, SCREEN_H - 1, FB);
+  if (s_flushMutex) xSemaphoreGive(s_flushMutex);
+  const uint32_t dur = millis() - t0;
+  if (dur >= 45) {                       // 录音时这行若频繁出现，就是麦克风 DMA 溢出的原因
+    static uint32_t slow = 0;
+    if (++slow <= 5 || (slow % 30) == 0)
+      Serial.printf("[GFX] flush %ums (slow #%u)\n", (unsigned)dur, (unsigned)slow);
   }
 }
 

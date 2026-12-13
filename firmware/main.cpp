@@ -5,6 +5,7 @@
 // ============================================================================
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>        // v3.11：换网时直接调 IDF 接口（Arduino 那层会自动抢重连）
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <time.h>
@@ -1259,9 +1260,206 @@ static void fetchAdsb() {
   http.end();
 }
 
-#define NET_WIFI_RETRY_MS  30000UL    // 一直连不上时，每隔多久主动重连（原 15s 会打断进行中的握手）
+#define NET_WIFI_RETRY_MS      30000UL    // 一般断线：30 秒主动重连
+#define NET_WIFI_RETRY_NOAP_MS 60000UL    // 找不到 AP：60 秒（本来就不在，折腾快了没用）
+#define NET_WIFI_RETRY_AUTH_MS 180000UL   // 密码/握手失败：3 分钟（除非用户改密码，重连没意义）
+#define NET_FALLBACK_AFTER_MS  45000UL    // 连不上多久之后开始找"密码簿里的别的网络"
+#define NET_FALLBACK_COOL_MS   300000UL   // 所有候选都失败后的冷却（5 分钟）
+#define NET_FB_TRY_MS          12000UL    // 每个候选网络给多久去握手（WPA2+DHCP 通常 3~8 秒）
+#define NET_FB_SCAN_TRIES          3      // 扫描失败的重试次数（STA 没停干净时扫不动）
+#define NET_FB_MAX_CAND            5      // 一次最多试几个（密码簿上限也是 5）
 #define NET_RETRY_ADSB_MS  20000UL    // 航班没拿到数据时的重试间隔
 #define NET_RETRY_WX_MS    15000UL    // 天气没拿到数据时的重试间隔
+
+// v3.11：存档里写的网络（Xiaomi_3600）在周围根本不存在，以前只会每 30 秒无脑
+// begin 一次，设置页永远显示 "CONNECTING.."，114 次 NO_AP_FOUND 在界面上
+// 跟"正在连"长得一模一样 —— 用户只能靠猜。现在两件事：
+//   ① 失败原因说人话（设置页 / STATUS 都能看到 NO AP FOUND / BAD PASSWORD）
+//   ② 密码簿里记着的网络，只要当前扫得到，就按"最近用过的在前"逐个尝试，
+//      连上哪个就把哪个升为主网络 —— 换个地方/路由器改名都不用再手动配一次。
+static uint32_t gWifiBadSince = 0;      // 从什么时候开始"主网络连不上"（0 = 正常）
+static uint32_t gWifiFallbackAt = 0;    // 上次找替代网络的时刻（冷却用）
+static uint8_t  gFbStage = 0;           // 0 空闲 / 1 断开等 IDLE / 2 扫描 / 3 逐个尝试
+static uint8_t  gFbScanTry = 0;         // 扫描失败重试计数
+static bool     gFbBegun = false;       // 当前候选是否已经 begin 过（断开后要等 IDLE）
+static uint32_t gFbT = 0;               // 当前阶段的起始时间
+static uint8_t  gFbN = 0, gFbIdx = 0;   // 候选总数 / 正在试第几个
+static char     gFbCand[NET_FB_MAX_CAND][34];
+static int8_t   gFbRssi[NET_FB_MAX_CAND];
+static char     gWifiFbFrom[34] = "";   // 换网前的主 SSID（日志用）
+
+static bool wifiBookFind(const String &ssid, String &pass);        // 定义在"Wi-Fi 密码簿"一节
+static void wifiBookPut(const String &ssid, const String &pass);   // 同上
+static uint8_t wifiBookCount(void);                                // 同上
+static uint8_t wifiCollectCandidates(void);                        // 同上
+
+static uint32_t wifiRetryGap() {
+  switch (gWifiLastReason) {
+    case WIFI_REASON_NO_AP_FOUND:             return NET_WIFI_RETRY_NOAP_MS;
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:       return NET_WIFI_RETRY_AUTH_MS;
+    default:                                  return NET_WIFI_RETRY_MS;
+  }
+}
+
+static bool wifiNoApReason() {
+  return (WiFi.status() == WL_NO_SSID_AVAIL) || (gWifiLastReason == WIFI_REASON_NO_AP_FOUND);
+}
+
+// 主网络"病了"的几种原因：找不到 AP、密码/握手失败、被拒。都值得换一个已知网络试。
+static bool wifiBadReason() {
+  return wifiNoApReason() ||
+         gWifiLastReason == WIFI_REASON_AUTH_FAIL ||
+         gWifiLastReason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+         gWifiLastReason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+         gWifiLastReason == WIFI_REASON_ASSOC_FAIL;
+}
+
+// 换网用的重连。教训（都试过了）：
+//   ① disconnect(true) 关射频后再 mode(WIFI_STA) 是空操作，STA 不重启，状态卡死；
+//   ② mode(WIFI_OFF) → mode(WIFI_STA) 会让 netif 重建，随后 begin 内部 config() 失败；
+//   ③ 直接调 esp_wifi_set_config/connect，netif 没挂好，connect 全失败。
+// 结论：什么都别预先做，直接 begin —— set_config 会覆盖旧配置并重新关联，
+// 这正是"用户在屏上点一个新网络"走的路径。
+static bool wifiHardConnect(const char *ssid, const char *pass) {
+  wifi_config_t conf = {};
+  strncpy((char *)conf.sta.ssid, ssid, sizeof(conf.sta.ssid) - 1);
+  if (pass && *pass) {
+    strncpy((char *)conf.sta.password, pass, sizeof(conf.sta.password) - 1);
+    conf.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+  } else {
+    conf.sta.threshold.authmode = WIFI_AUTH_OPEN;
+  }
+  esp_err_t e1 = esp_wifi_set_config(WIFI_IF_STA, &conf);
+  esp_err_t e2 = ESP_FAIL;
+  for (int i = 0; i < 5; i++) {          // ESP_ERR_WIFI_STATE：驱动还在退出上一次 connecting
+    e2 = esp_wifi_connect();
+    if (e2 == ESP_OK) break;
+    delay(150);
+  }
+  Serial.printf("[NET] '%s' passLen=%d status=%d set_config=%s connect=%s\n",
+                ssid, pass ? (int)strlen(pass) : 0, (int)WiFi.status(),
+                esp_err_to_name(e1), esp_err_to_name(e2));
+  return e1 == ESP_OK && e2 == ESP_OK;
+}
+
+// 自动连接状态机。返回 true = 正在扫描/尝试候选，普通重连要让出射频。
+// 阶段：0 空闲 → 1 断开等驱动停下 → 2 扫描 → 3 逐个尝试。
+// 阶段 1 是必须的：STA 还在 connecting 时 scanNetworks() 一律返回 -2，
+// 而 disconnect() 是异步的，紧接着扫必然失败（实测第一次就是这么挂的）。
+static bool wifiFallbackTick(uint32_t now, bool connected) {
+  // ── 阶段 1：断开 STA，等它真的回到 IDLE
+  if (gFbStage == 1) {
+    if (WiFi.status() != WL_IDLE_STATUS && now - gFbT < 1500) return true;
+    int r = WiFi.scanNetworks(true, false);      // 异步，别卡主循环
+    if (r == WIFI_SCAN_FAILED) {
+      gFbScanTry++;
+      if (gFbScanTry >= NET_FB_SCAN_TRIES) {
+        Serial.println("[NET] 扫描一直失败，放弃本次自动连接");
+        gFbStage = 0; gWifiFallbackAt = now;
+        WiFi.setAutoReconnect(true);
+        return false;
+      }
+      Serial.printf("[NET] 扫描失败，重试 %u/%u\n", gFbScanTry, NET_FB_SCAN_TRIES);
+      WiFi.disconnect(false, false);
+      gFbT = now;                                 // 留在阶段 1，下一轮再来
+      return true;
+    }
+    gFbStage = 2; gFbT = now;
+    Serial.println("[NET] 已发起扫描（STA 已停下）");
+    return true;
+  }
+
+  // ── 阶段 2：等扫描结果
+  if (gFbStage == 2) {
+    int n = WiFi.scanComplete();
+    if (n < 0 && now - gFbT < 10000) return true;         // -1 进行中，最多等 10 秒
+    if (n == WIFI_SCAN_FAILED) {
+      WiFi.scanDelete();
+      gFbScanTry++;
+      Serial.printf("[NET] 扫描没结果（%u/%u），重来\n", gFbScanTry, NET_FB_SCAN_TRIES);
+      gFbStage = 1; gFbT = now; gFbScanTry = 0;
+      WiFi.disconnect(false, false);
+      return true;
+    }
+    gFbN = wifiCollectCandidates();
+    WiFi.scanDelete();
+    Serial.printf("[NET] 扫描到 %d 个 AP，密码簿里扫得到 %u 个\n", n, (unsigned)gFbN);
+    gFbScanTry = 0;
+    if (!gFbN) {
+      gFbStage = 0;
+      gWifiFallbackAt = now;
+      WiFi.setAutoReconnect(true);
+      Serial.println("[NET] 没有可用的已保存网络（5 分钟后再试）");
+      return false;
+    }
+    gFbIdx = 0; gFbT = now; gFbStage = 3; gFbBegun = false;
+    return true;                        // 交给阶段 3，begin 会覆盖旧配置
+
+  }
+
+  // ── 阶段 3：逐个尝试
+  if (gFbStage == 3) {
+    if (connected) {
+      String cur = WiFi.SSID();
+      if (cur != String(gFbCand[gFbIdx])) {      // 连上的不是候选（原网络自己回来了）
+        Serial.printf("[NET] 连上的是 '%s'，放弃候选流程\n", cur.c_str());
+        gFbStage = 0;
+        WiFi.setAutoReconnect(true);
+        return false;
+      }
+      String ssid(gFbCand[gFbIdx]), pass;
+      wifiBookFind(ssid, pass);
+      cfgSet("ssid", ssid); cfgSet("pass", pass);   // 升为主网络，下次开机直连
+      gCfg.ssid = ssid; gCfg.pass = pass;
+      wifiBookPut(ssid, pass);                      // 密码簿置顶
+      char tb[72];
+      snprintf(tb, sizeof(tb), "已连上 %s", ssid.c_str());
+      showToast(tb);
+      Serial.printf("[NET] 自动连接成功：'%s'（%d dBm），已设为主网络\n",
+                    ssid.c_str(), (int)gFbRssi[gFbIdx]);
+      gFbStage = 0; gWifiBadSince = 0;
+      WiFi.setAutoReconnect(true);
+      return false;
+    }
+    // 断开后不能马上 begin：驱动还在 connecting，会直接返回 WL_CONNECT_FAILED
+    // （串口里只留一句 "sta is connecting, return error"，然后白等 9 秒）
+    if (!gFbBegun) {
+      // 扫描结束到能 connect 之间必须留个空档：驱动还挂在 scan 状态时，
+      // esp_wifi_connect() 直接返回 ESP_ERR_WIFI_STATE（串口里那句
+      // "sta is connecting, return error"），begin 就给 WL_CONNECT_FAILED(4)。
+      // 900ms 是实测够用的值；顺便等 STA 落到 DISCONNECTED。
+      if (now - gFbT < 900) return true;
+      if (WiFi.status() != WL_DISCONNECTED && now - gFbT < 2000) return true;
+      String pass;
+      wifiBookFind(String(gFbCand[gFbIdx]), pass);
+      bool ok = wifiHardConnect(gFbCand[gFbIdx], pass.c_str());
+      Serial.printf("[NET] 试候选 #%u '%s'（%d dBm）connect=%s\n",
+                    gFbIdx + 1, gFbCand[gFbIdx], (int)gFbRssi[gFbIdx], ok ? "OK" : "FAILED");
+      gFbBegun = true; gFbT = now;
+      return true;
+    }
+    if (now - gFbT < NET_FB_TRY_MS) return true;
+    Serial.printf("[NET] 候选 '%s' %u 秒没连上：status=%d reason=%u %s\n",
+                  gFbCand[gFbIdx], (unsigned)(NET_FB_TRY_MS / 1000),
+                  (int)WiFi.status(), (unsigned)gWifiLastReason,
+                  WiFi.disconnectReasonName((wifi_err_reason_t)gWifiLastReason));
+    gFbIdx++;
+    if (gFbIdx >= gFbN) {
+      Serial.println("[NET] 密码簿里能扫到的都试过了，恢复原网络");
+      gFbStage = 0;
+      gFbBegun = false;
+      gWifiFallbackAt = now;                        // 进冷却，别反复扫
+      wifiHardConnect(gCfg.ssid.c_str(), gCfg.pass.c_str());
+      WiFi.setAutoReconnect(true);
+      return false;
+    }
+    gFbT = now; gFbBegun = false;       // 直接 begin 下一个，配置会被覆盖
+    return true;
+  }
+  return false;
+}
 
 // Wi-Fi 连线控制由主循环推进，语音/HTTPS 阻塞时仍可检测断线并重连。
 static void netPollConnection() {
@@ -1275,6 +1473,20 @@ static void netPollConnection() {
   lastPoll = now;
 
   const bool connected = WiFi.status() == WL_CONNECTED;
+
+  // 用户自己进了配网页：放弃正在进行的自动尝试，别跟扫描抢射频
+  if ((gProvActive || curPage == P_WIFI) && gFbStage) {
+    gFbStage = 0; gFbIdx = gFbN;
+    WiFi.setAutoReconnect(true);        // 扫描期间掐掉的自动重连要还回去
+    Serial.println("[NET] 进入配网页，放弃自动连接尝试");
+  }
+
+  // ── 自动连接（扫描 / 逐个试密码簿里的网络），它自己占射频，期间不走普通重连
+  if (!gProvActive && curPage != P_WIFI && wifiFallbackTick(now, connected)) {
+    reconnectPhase = 0;
+    return;
+  }
+
   if (wifiOK.exchange(connected) != connected) {
     Serial.printf("[NET] wifi %s%s\n", connected ? "UP " : "DOWN",
                   connected ? WiFi.localIP().toString().c_str() : "");
@@ -1283,21 +1495,48 @@ static void netPollConnection() {
       lastWx.store(0);
       lastAdsb.store(0);
       retry = 0;
+      gWifiBadSince = 0;
     } else {
       lastRetry = now;
     }
   }
   if (connected || gProvActive || gNetHold || curPage == P_WIFI || !gCfg.ssid.length()) {
     reconnectPhase = 0;
+    if (connected) gWifiBadSince = 0;
     return;
   }
 
+
+  // 只要走到这里就是"没连上"。不再挑 reason —— 有些失败（比如
+  // esp_wifi_set_config 报 NVS 满）连 disconnect 事件都不产生，reason 一直是 0，
+  // 按 reason 过滤会永远不触发换网。计时到了就去找，找不到自然进冷却。
+  if (!gWifiBadSince) gWifiBadSince = now;
+  {
+    if (now - gWifiBadSince >= NET_FALLBACK_AFTER_MS &&
+        wifiBookCount() > 1 &&     // 只有主网络一个就不必扫了，扫了也没得换
+        (gWifiFallbackAt == 0 || now - gWifiFallbackAt >= NET_FALLBACK_COOL_MS)) {
+      Serial.printf("[NET] '%s' 已 %u 秒连不上（%s），开始找密码簿里的其他网络\n",
+                    gCfg.ssid.c_str(), (unsigned)((now - gWifiBadSince) / 1000),
+                    wifiNoApReason() ? "找不到 AP" :
+                    gWifiLastReason ? WiFi.disconnectReasonName((wifi_err_reason_t)gWifiLastReason)
+                                    : "没有任何连接事件");
+      strncpy(gWifiFbFrom, gCfg.ssid.c_str(), sizeof(gWifiFbFrom) - 1);
+      gWifiFbFrom[sizeof(gWifiFbFrom) - 1] = 0;
+      // 驱动自己会不停 begin，扫描期间必须先掐掉，否则 scanNetworks() 必然 -2
+      WiFi.setAutoReconnect(false);
+      WiFi.disconnect(false, false);
+      gFbStage = 1; gFbT = now; gFbN = 0; gFbIdx = 0; gFbScanTry = 0;
+      reconnectPhase = 0;
+      return;
+    }
+  }
+
   if (!reconnectPhase) {
-    if (now - lastRetry < NET_WIFI_RETRY_MS) return;
+    if (now - lastRetry < wifiRetryGap()) return;
     lastRetry = now;
     Serial.printf("[NET] wifi retry #%d reason=%u %s\n", ++retry, (unsigned)gWifiLastReason,
                   WiFi.disconnectReasonName((wifi_err_reason_t)gWifiLastReason));
-    WiFi.disconnect(true, false);
+    WiFi.disconnect(false, false);        // v3.11：不再关射频，只断连接
     resumeAt = now + 200;
     reconnectPhase = 1;
   } else if ((int32_t)(now - resumeAt) >= 0) {
@@ -2473,6 +2712,56 @@ static void wifiBookDump() {
   Serial.printf("[WIFI] %d network(s) with remembered password\n", cnt);
 }
 
+static uint8_t wifiBookCount() {
+  uint8_t c = 0; int p = 0;
+  while (p < (int)gWifiBook.length()) {
+    int nl = gWifiBook.indexOf('\n', p);
+    if (nl < 0) nl = (int)gWifiBook.length();
+    int tab = gWifiBook.indexOf('\t', p);
+    if (tab >= 0 && tab < nl) c++;
+    p = nl + 1;
+  }
+  return c;
+}
+
+// 按密码簿顺序（最近用过的在前）挑出"当前扫得到"的网络，最多 NET_FB_MAX_CAND 个。
+// 顺序即优先级：先试最近连过的，比"谁信号强"更符合直觉（用户可能故意想连那个）。
+// 同一 SSID 有多个 AP 时取信号最强的一条；跳过当前主网络 —— 它由普通重连负责。
+static uint8_t wifiCollectCandidates(void) {
+  int n = WiFi.scanComplete();
+  uint8_t out = 0;
+  if (n <= 0) return 0;
+  int p = 0;
+  while (p < (int)gWifiBook.length() && out < NET_FB_MAX_CAND) {
+    int nl = gWifiBook.indexOf('\n', p);
+    if (nl < 0) nl = (int)gWifiBook.length();
+    String line = gWifiBook.substring(p, nl);
+    int tab = line.indexOf('\t');
+    if (tab > 0) {
+      String ssid = line.substring(0, tab);
+      ssid.trim();
+      if (ssid.length() && ssid != gCfg.ssid) {
+        int best = -128;
+        for (int i = 0; i < n; i++) {
+          if (WiFi.SSID(i) == ssid) { int r = WiFi.RSSI(i); if (r > best) best = r; }
+        }
+        bool dup = false;
+        for (int k = 0; k < out; k++) if (ssid == gFbCand[k]) { dup = true; break; }
+        if (!dup && best > -100) {            // -100 dBm 以下基本握不上手，别浪费 9 秒
+          strncpy(gFbCand[out], ssid.c_str(), 33);
+          gFbCand[out][33] = 0;
+          gFbRssi[out] = (int8_t)best;
+          out++;
+        }
+      }
+    }
+    p = nl + 1;
+  }
+  for (uint8_t i = 0; i < out; i++)
+    Serial.printf("[NET]   候选 %u: %-24s %d dBm\n", i + 1, gFbCand[i], (int)gFbRssi[i]);
+  return out;
+}
+
 static void wifiScanStart() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -2743,12 +3032,24 @@ static void renderSettings() {
 
   // ── 第 1 行：Wi-Fi（显示当前 SSID / 状态，点击进配网页）
   fillRoundRect(ST_RX, ST_R1, ST_RW, ST_RH, 10, COL(28, 36, 44));
-  drawWifiIcon(ST_RX + 22, ST_R1 + 18, wifiOK ? C_GREEN : C_GREY);
+  // v3.11：连不上要说清"为什么"。以前只要存了 ssid 就永远显示 CONNECTING..，
+  // 结果 114 次 NO_AP_FOUND 在界面上跟"正在连"长得一模一样，用户只能靠猜。
+  const char *st;
+  uint16_t stCol;
+  if (wifiOK)                       { st = gCfg.ssid.c_str(); stCol = C_GREEN; }
+  else if (!gCfg.ssid.length())     { st = "NOT SET";         stCol = C_GREY; }
+  else if (gFbStage)                { st = "SCANNING..";      stCol = C_GREY; }
+  else if (wifiNoApReason())        { st = "NO AP FOUND";     stCol = C_ORANGE; }
+  else if (gWifiLastReason == WIFI_REASON_AUTH_FAIL ||
+           gWifiLastReason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+           gWifiLastReason == WIFI_REASON_HANDSHAKE_TIMEOUT)
+                                    { st = "BAD PASSWORD";     stCol = COL(255, 122, 100); }
+  else                              { st = "CONNECTING..";    stCol = C_GREY; }
+  drawWifiIcon(ST_RX + 22, ST_R1 + 18, stCol);
   drawText(ST_RX + 40, ST_R1 + 11, "WIFI", C_WHITE, 12, 1, 0);
-  const char *st = wifiOK ? gCfg.ssid.c_str() : (gCfg.ssid.length() ? "CONNECTING.." : "NOT SET");
   char wbuf[26];
   fitText(wbuf, sizeof(wbuf), st, 12, 150);
-  drawText(ST_RX + ST_RW - 26, ST_R1 + 11, wbuf, wifiOK ? C_GREEN : C_GREY, 12, 1, 2);
+  drawText(ST_RX + ST_RW - 26, ST_R1 + 11, wbuf, stCol, 12, 1, 2);
   drawText(ST_RX + ST_RW - 12, ST_R1 + 11, ">", C_GREY, 12, 1, 1);
 
   // ── 第 2 行：亮度
@@ -3111,10 +3412,31 @@ static void renderApps() {
 // 「左右滑 = 回上一层」重复。现在返回只有一条路：左右/下滑回上一层、上滑回表盘，
 // 子页（期限/选词书/城市/录音列表/小智绑定/曲库）滑一下只关自己那层。
 
-// UTF-8 安全的居中自动换行：按整字符累加像素宽，超宽断到下一行。
-// x = 行中心；y = 第一行字形顶部；返回实际画了几行。
-static int drawWrapText(const char *s, int x, int y, int maxW, int lineH,
-                        int maxLines, uint16_t col, int font) {
+// UTF-8 安全的自动换行：按整字符累加像素宽，超宽断到下一行。
+// align=1 时 x = 行中心；align=0 时 x = 左起点。y = 第一行字形顶部；返回实际画了几行。
+// 多行长文本（小智的"你说/小智说"）必须用 align=0 —— 每行居中会让左右边缘参差，
+// 中文长句读起来像手写便条，左对齐才是正文该有的样子。
+static uint32_t u8code(const char *p, int len) {
+  if (len <= 1) return (unsigned char)p[0];
+  if (len == 2) return ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+  if (len == 3) return ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+  return ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+         ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+}
+// 中文标点不允许出现在行首（"避头点"）：断行时若正好轮到标点，允许它超出 maxW
+// 挤在本行末尾，比让"？"单独占一行好看得多。
+static bool isCjkPunct(uint32_t cp) {
+  switch (cp) {
+    case 0x3002: case 0x3001: case 0xFF0C: case 0xFF0E: case 0xFF1F: case 0xFF01:
+    case 0xFF1B: case 0xFF1A: case 0xFF09: case 0xFF08: case 0x201C: case 0x201D:
+    case 0x2018: case 0x2019: case 0x300A: case 0x300B: case 0x2026: case 0xFF5E:
+      return true;
+  }
+  return false;
+}
+
+static int drawWrapTextEx(const char *s, int x, int y, int maxW, int lineH,
+                          int maxLines, uint16_t col, int font, int align) {
   if (!s || !*s) return 0;
   int lines = 0;
   const char *p = s;
@@ -3127,15 +3449,34 @@ static int drawWrapText(const char *s, int x, int y, int maxW, int lineH,
       if (*(p + clen - 1) == 0) clen = strlen(p);   // 尾部残串保护
       if (clen == 1 && *p == '\n') { p++; break; }
       char tmp[8]; memcpy(tmp, p, clen); tmp[clen] = 0;
-      if (n > 0 && textWidth(buf, font, 1) + textWidth(tmp, font, 1) > maxW) break;
+      if (n > 0 && textWidth(buf, font, 1) + textWidth(tmp, font, 1) > maxW) {
+        // 避头点：标点跟着上一行走（最多超一个字宽），不另起一行
+        if (isCjkPunct(u8code(p, clen)) && n + clen < (int)sizeof(buf)) {
+          memcpy(buf + n, p, clen); n += clen; buf[n] = 0; p += clen;
+        }
+        break;
+      }
+      // buf 96 字节装不下就提前断行（正常 maxW 240 只到 15 个汉字，兜底用）
+      if (n + clen >= (int)sizeof(buf)) break;
       memcpy(buf + n, p, clen); n += clen; buf[n] = 0;
       p += clen;
     }
     if (n == 0 && !*p) break;
-    drawText(x, y + lines * lineH, buf, col, font, 1, 1);
+    drawText(x, y + lines * lineH, buf, col, font, 1, align);
     lines++;
   }
   return lines;
+}
+
+static int drawWrapText(const char *s, int x, int y, int maxW, int lineH,
+                        int maxLines, uint16_t col, int font) {
+  return drawWrapTextEx(s, x, y, maxW, lineH, maxLines, col, font, 1);
+}
+
+// 左对齐版（x = 左起点）
+static int drawWrapTextL(const char *s, int x, int y, int maxW, int lineH,
+                         int maxLines, uint16_t col, int font) {
+  return drawWrapTextEx(s, x, y, maxW, lineH, maxLines, col, font, 0);
 }
 
 static String crTrimPunct(String s);   // 定义在后面；分页断行要剪掉行尾孤立标点
@@ -3302,24 +3643,31 @@ static void renderChat() {
   }
 
   // ---- 你说（灰色小字，来自服务器 stt） ----
+  // v3.11：正文一律左对齐（x=60 起，宽 240）。原来每行居中，长句左右边缘参差，
+  // 且断行常把 1~2 个字挤到最后一行，看起来像排版坏了。
   String heard = crTrimPunct(xzGetText(gXzHeard));
   String reply = crTrimPunct(xzGetText(gXzReply));
   String err = xzGetText(gXzErrText);
+  int heardLines = 0;
   if (heard.length()) {
-    drawText(180, 100, "你", COL(120, 132, 148), 16, 1, 1);
-    drawWrapText(heard.c_str(), 180, 118, 258, 18, 2, C_CREAM, 16);
+    drawText(60, 96, "你", COL(112, 122, 138), 16, 1, 0);
+    heardLines = drawWrapTextL(heard.c_str(), 60, 117, 246, 18, 2, COL(176, 186, 200), 16);
   }
 
   // ---- 小智说（TTS 逐句文本，最多 4 行） ----
+  // 起点跟着"你说"的行数走，中间留 6px —— 原来固定在 152，"你说"两行时最后一行
+  // 正好压在回复第一行上，看着像同一段文字。
+  int yReply = heardLines ? (117 + heardLines * 18 + 6) : 152;
+  if (yReply > 168) yReply = 168;                 // 别把回复挤到按钮上
   if (reply.length()) {
-    drawWrapText(reply.c_str(), 180, 152, 258, 19, 4, C_WHITE, 16);
+    drawWrapTextL(reply.c_str(), 60, yReply, 246, 19, 4, C_WHITE, 16);
   } else if (!heard.length() && !active) {
     drawText(180, 150, "连续对话", COL(120, 132, 148), 16, 1, 1);
     drawText(180, 176, "说完不用再点", COL(96, 108, 124), 16, 1, 1);
   }
 
   if (st == XC_ERROR && err.length()) {
-    drawWrapText(err.c_str(), 180, 196, 250, 18, 2, COL(240, 150, 140), 16);
+    drawWrapTextL(err.c_str(), 60, 196, 240, 18, 2, COL(240, 150, 140), 16);
   }
 
   // ---- 底部主键：说话 / 说完 / 打断（统一网格 + 语义配色）----
@@ -3869,6 +4217,37 @@ bool cfgExtra(const String &raw) {
     provisionStart();
     return true;
   }
+  if (raw.startsWith("WIFISET ")) {
+    // WIFISET <ssid>|<pass>   推荐：SSID 可以带空格（手机热点常叫 "Xiaomi 13 Ultra"）
+    // WIFISET <ssid> <pass>   兼容：SSID 不含空格时用空格分隔
+    // WIFISET <ssid>          开放网络
+    String rest = raw.substring(8);
+    rest.trim();
+    String ssid, pass;
+    int sep = rest.indexOf('|');
+    if (sep >= 0) {
+      ssid = rest.substring(0, sep);
+      pass = rest.substring(sep + 1);
+    } else {
+      int sp = rest.indexOf(' ');
+      ssid = (sp > 0) ? rest.substring(0, sp) : rest;
+      pass = (sp > 0) ? rest.substring(sp + 1) : String("");
+    }
+    ssid.trim();
+    if (!ssid.length()) { Serial.println("[CFG] usage: WIFISET <ssid>|<pass>"); return true; }
+    cfgSet("ssid", ssid); cfgSet("pass", pass);
+    gCfg.ssid = ssid; gCfg.pass = pass;
+    if (pass.length()) wifiBookPut(ssid, pass);
+    gWifiBadSince = 0; gWifiFallbackAt = 0; gFbStage = 0; gFbBegun = false;
+    // 已连接时 set_config 不会拆掉旧链路 —— 会出现"配置是 A、实际还连着 B"的假连接。
+    // 先断一次再连，状态才对得上（断开后 esp_wifi_connect 可能报 STATE，内部会重试）。
+    WiFi.disconnect(false, false);
+    delay(150);
+    bool ok = wifiHardConnect(gCfg.ssid.c_str(), gCfg.pass.c_str());
+    Serial.printf("[CFG] wifi -> '%s' (%d chars pass), connect=%s\n",
+                  ssid.c_str(), (int)pass.length(), ok ? "OK" : "FAILED");
+    return true;
+  }
   if (up == "WIFI") {
     enterWifiList(); render();
     Serial.println("[CFG] opened on-device Wi-Fi setup (async scan started)");
@@ -4411,6 +4790,15 @@ bool cfgExtra(const String &raw) {
                     (unsigned long)gWifiDiscCount, (int)WiFi.channel(), (int)WiFi.getMode());
       Serial.printf("  WiFi ssid : '%s' saved, %d chars pass\n",
                     gCfg.ssid.c_str(), (int)gCfg.pass.length());
+      // v3.11：把"为什么连不上"直接说出来，省得再对着 reason 码猜
+      Serial.printf("  WiFi hint : %s\n",
+                    !gCfg.ssid.length() ? "未保存任何网络" :
+                    wifiOK              ? "已连接" :
+                    gFbStage            ? "正在扫描/尝试密码簿里的其他网络" :
+                    wifiNoApReason()    ? "主网络不在周围（不是密码问题：路由器改名/只在 5G/关了 2.4G/离太远）" :
+                    (gWifiLastReason == WIFI_REASON_AUTH_FAIL ||
+                     gWifiLastReason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT) ?
+                                          "密码或加密方式不符" : "正在握手");
     }
     Serial.printf("  Clock     : %04d-%02d-%02d %02d:%02d:%02d  src=%s  boot=%s  NTP=%s\n",
                   gYear, gMon, gDay, gHour, gMin, gSec, gTimeSrc, gBootTimeSrc,

@@ -59,6 +59,7 @@ static void micTask(void *) {
   static int16_t raw[768];
   int count = 0;
   int dec = 0, sum = 0;
+  int peak = 0, dc = 0;
   esp_err_t lastError = ESP_OK;
   const bool stream = gMicStream.load();
   while (gMicOn.load() && (stream || count < gMicCapacity)) {
@@ -71,6 +72,9 @@ static void micTask(void *) {
       sum += raw[i * 2];
       if (++dec == 3) {
         const int16_t v = sum / 3;
+        dc += v;
+        int a = v < 0 ? -v : v;
+        if (a > peak) peak = a;
         if (stream) {
           gMicRing[gMicW.load() % MIC_RING_SAMPLES] = v;
           gMicW.fetch_add(1);
@@ -84,6 +88,9 @@ static void micTask(void *) {
     if (!stream) gMicN.store(count);
   }
   if (count == 0 && !stream) Serial.printf("[MIC] no PCM, I2S status=0x%x\n", (unsigned)lastError);
+  else if (!stream && count > 0)
+    Serial.printf("[MIC] %d samples peak=%d dcAvg=%d (gain 36dB; peak>30000 = 削波)\n",
+                  count, peak, count ? dc / count : 0);
   gMicTaskActive.store(false);
   vTaskDelete(nullptr);
 }
@@ -119,7 +126,7 @@ static void micPinEdges(uint32_t ms, const char *tag) {
                 tag, cnt[0], cnt[1], cnt[2], (unsigned long)ms);
 }
 
-static bool micBegin(int gainDb = 30, int capacity = MIC_MAX_SAMPLES, bool stream = false) {
+static bool micBegin(int gainDb = 36, int capacity = MIC_MAX_SAMPLES, bool stream = false) {
   if (gMicOn.load()) return false;
   if (!gAudioReady || !gAudio) { Serial.println("[MIC] audio subsystem not ready"); return false; }
   gMicChan = gAudio->getRxHandle();
@@ -301,7 +308,7 @@ static void micCmd(const String &cmd) {
     int secs = cmd.length() > 8 ? cmd.substring(8).toInt() : 3;
     if (secs < 1) secs = 3;
     if (secs > 60) secs = 60;
-    if (!micBegin(30, secs * 16000)) return;
+    if (!micBegin(36, secs * 16000)) return;
     delay(secs * 1000);
     micStop();
     int peak, rms; micLevel(peak, rms);
